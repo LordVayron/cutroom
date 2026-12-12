@@ -60,7 +60,7 @@ class FaceObservation:
     mouth_motion: float
 
 
-def _download(url: str, destination: Path, max_height: int) -> Path:
+def _download(url: str, destination: Path, max_height: int) -> tuple[Path, str]:
     metadata_options = {
         "noplaylist": True,
         "quiet": True,
@@ -89,15 +89,16 @@ def _download(url: str, destination: Path, max_height: int) -> Path:
     }
     with YoutubeDL(options) as downloader:
         info = downloader.extract_info(url, download=True)
+        title = str(info.get("title") or metadata.get("title") or "").strip()[:200]
         requested = info.get("requested_downloads") or []
         if requested and requested[0].get("filepath"):
-            return Path(requested[0]["filepath"])
+            return Path(requested[0]["filepath"]), title
         prepared = Path(downloader.prepare_filename(info))
         merged = prepared.with_suffix(".mp4")
-        return merged if merged.exists() else prepared
+        return (merged if merged.exists() else prepared), title
 
 
-async def download_source(url: str, destination: Path, max_height: int) -> Path:
+async def download_source(url: str, destination: Path, max_height: int) -> tuple[Path, str]:
     destination.mkdir(parents=True, exist_ok=True)
     return await asyncio.to_thread(_download, url, destination, max_height)
 

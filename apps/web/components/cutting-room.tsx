@@ -72,8 +72,10 @@ function SourceForm({
     setError("");
     const form = new FormData(event.currentTarget);
     form.set("override_brand_captions", "true");
-    if (mode === "url") form.delete("file");
-    else form.delete("source_url");
+    if (mode === "url") {
+      form.delete("file");
+      form.set("source_url", String(form.get("source_url")).trim());
+    } else form.delete("source_url");
     try {
       onCreated(await api.create(form));
     } catch (caught) {
@@ -85,6 +87,27 @@ function SourceForm({
 
   return (
     <form className={compact ? "source-form compact" : "source-form"} onSubmit={submit}>
+      <div className="source-tabs" role="tablist" aria-label="Source type">
+        <button type="button" className={mode === "url" ? "active" : ""} onClick={() => setMode("url")}>
+          Link
+        </button>
+        <button type="button" className={mode === "file" ? "active" : ""} onClick={() => setMode("file")}>
+          Upload
+        </button>
+      </div>
+      {mode === "url" ? (
+        <label>
+          <span>Paste a podcast video link</span>
+          <input name="source_url" type="url" placeholder="https://youtube.com/watch?v=…" required />
+        </label>
+      ) : (
+        <label className="file-field">
+          <span>Video file</span>
+          <input name="file" type="file" accept="video/*" required />
+          <b>Choose a video from your computer</b>
+          <small>MP4, MOV, WebM · processed locally</small>
+        </label>
+      )}
       <div className="folder-assignment">
         <label>
           <span>Brand folder</span>
@@ -104,31 +127,6 @@ function SourceForm({
           <small>{selectedFolder.watermark_url ? `PNG · ${selectedFolder.watermark_position}` : "No watermark"}</small>
         </div>
       )}
-      <div className="source-tabs" role="tablist" aria-label="Source type">
-        <button type="button" className={mode === "url" ? "active" : ""} onClick={() => setMode("url")}>
-          Link
-        </button>
-        <button type="button" className={mode === "file" ? "active" : ""} onClick={() => setMode("file")}>
-          Upload
-        </button>
-      </div>
-      <label>
-        <span>Project title</span>
-        <input name="title" placeholder="The episode about creative courage" required maxLength={200} />
-      </label>
-      {mode === "url" ? (
-        <label>
-          <span>Video URL</span>
-          <input name="source_url" type="url" placeholder="https://youtube.com/watch?v=…" required />
-        </label>
-      ) : (
-        <label className="file-field">
-          <span>Video file</span>
-          <input name="file" type="file" accept="video/*" required />
-          <b>Choose a video from your computer</b>
-          <small>MP4, MOV, WebM · processed locally</small>
-        </label>
-      )}
       <label className="range-field">
         <span>How many clips?</span>
         <div className="range-readout">
@@ -142,7 +140,13 @@ function SourceForm({
           />
           <b>{String(clipCount).padStart(2, "0")}</b>
         </div>
-        <small>Series parts count toward this total.</small>
+        <small>Up to this many distinct moments, including series parts.</small>
+      </label>
+      <details className="source-options">
+        <summary>Episode title &amp; styling · {selectedFolder?.platform ?? platform} · {captionMotion}</summary>
+      <label>
+        <span>Project title (optional)</span>
+        <input name="title" placeholder="Use the episode title or filename" maxLength={200} />
       </label>
       {!selectedFolder && (
         <label>
@@ -222,9 +226,10 @@ function SourceForm({
           </label>
         </div>
       </fieldset>
+      </details>
       {error && <p className="form-error">{error}</p>}
       <button className="primary-action" disabled={busy}>
-        <span>{busy ? "Sending to the cutting room…" : "Find the moments"}</span>
+        <span>{busy ? "Sending to the cutting room…" : "Find highlights"}</span>
         <ArrowIcon />
       </button>
     </form>
@@ -298,12 +303,12 @@ function BrandFolderModal({
               <label><span>Accent</span><input name="caption_accent" type="color" value={accent} onChange={(event) => setAccent(event.target.value.toUpperCase())} /></label>
             </div>
             <label className="watermark-upload">
-              <span>Watermark PNG</span>
+              <span>Watermark PNG (optional)</span>
               <input name="watermark" type="file" accept="image/png,.png" onChange={(event) => {
                 const file = event.target.files?.[0];
                 setWatermarkPreview(file ? URL.createObjectURL(file) : "");
               }} />
-              <b>{watermarkPreview ? "PNG loaded — choose its position" : "Choose a transparent PNG"}</b>
+              <b>{watermarkPreview ? "PNG loaded — choose its position" : "Add a transparent PNG (optional)"}</b>
               <small>Maximum 10 MB. Original transparency is preserved.</small>
             </label>
           </section>
@@ -876,6 +881,7 @@ function ProjectWorkspace({
   onChooseSource: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [previewFailed, setPreviewFailed] = useState(false);
   const [inspecting, setInspecting] = useState(false);
   const [creativeBusy, setCreativeBusy] = useState<"repair" | null>(null);
   const [error, setError] = useState("");
@@ -1037,10 +1043,10 @@ function ProjectWorkspace({
         <div className="panel-heading">
           <div>
             <p className="eyebrow">Ranked selects</p>
-            <h2>{project.clips.length} moments with a pulse.</h2>
+            <h2>{project.clips.length} ranked {project.clips.length === 1 ? "highlight" : "highlights"}</h2>
             {project.duplicate_ideas_filtered > 0 && (
               <p className="duplicate-ledger">
-                <b>{project.duplicate_ideas_filtered}</b> repeated concept{project.duplicate_ideas_filtered === 1 ? "" : "s"} held back by library memory
+                <b>{project.duplicate_ideas_filtered}</b> repeated concept{project.duplicate_ideas_filtered === 1 ? "" : "s"} filtered from this episode or library
               </p>
             )}
           </div>
@@ -1079,10 +1085,10 @@ function ProjectWorkspace({
 
       <aside className="preview-panel">
         <div className="preview-heading">
-          <span>{project.platform === "linkedin" ? "4:5" : "9:16"} proof · {project.platform}</span>
+          <span>{selectedClip?.render_url ? "Rendered clip" : "Original footage"} · {project.platform}</span>
           <span className={`status-pill ${previewStatus}`}>{previewStatus}</span>
         </div>
-        <div className={`phone-frame ${project.platform === "linkedin" ? "platform-linkedin" : ""}`}>
+        <div className={`phone-frame ${selectedClip?.render_url ? "" : "source-review"} ${project.platform === "linkedin" ? "platform-linkedin" : ""}`}>
           {selectedClip?.render_url ? (
             <video
               key={`${selectedClip.id}:${selectedClip.edit_revision}`}
@@ -1091,18 +1097,39 @@ function ProjectWorkspace({
               playsInline
               preload="metadata"
             />
+          ) : selectedClip && !previewFailed ? (
+            <video
+              aria-label="Original footage for this highlight"
+              src={`${API_URL}/api/projects/${project.id}/source#t=${selectedClip.start_seconds},${selectedClip.end_seconds}`}
+              controls playsInline preload="metadata"
+              onError={() => setPreviewFailed(true)}
+              onPlay={({ currentTarget: video }) => {
+                if (video.currentTime < selectedClip.start_seconds || video.currentTime >= selectedClip.end_seconds - 0.1)
+                  video.currentTime = selectedClip.start_seconds;
+              }}
+              onTimeUpdate={({ currentTarget: video }) => {
+                if (video.currentTime >= selectedClip.end_seconds) video.pause();
+              }}
+            />
           ) : (
             <div className="preview-placeholder">
               <span className="frame-corner top-left" />
               <span className="frame-corner top-right" />
               <span className="frame-corner bottom-left" />
               <span className="frame-corner bottom-right" />
-              <p>FRAME</p>
+              <p>Render to preview</p>
               <b>{selectedClip ? selectedClip.title : "Choose a select"}</b>
               <small>{project.platform === "linkedin" ? "1080 × 1350" : "1080 × 1920"}</small>
             </div>
           )}
         </div>
+        {selectedClip && (
+          <nav className="review-nav" aria-label="Review highlights">
+            <button disabled={selectedClip === project.clips[0]} onClick={() => selectClip(project.clips[project.clips.indexOf(selectedClip) - 1].id)}>← Previous</button>
+            <span>{formatTime(selectedClip.start_seconds)} – {formatTime(selectedClip.end_seconds)}</span>
+            <button disabled={selectedClip === project.clips.at(-1)} onClick={() => selectClip(project.clips[project.clips.indexOf(selectedClip) + 1].id)}>Next →</button>
+          </nav>
+        )}
         {selectedClip && (
           <section className={`creative-assist ${selectedClip.hook_repair.status}`}>
             <header>
@@ -1333,6 +1360,8 @@ export function CuttingRoom() {
     try {
       const detail = await api.project(id);
       setProject(detail);
+      setProjects((items) => items.map((item) => item.id === id
+        ? { ...item, title: detail.title, status: detail.status } : item));
       setSelectedClipId((current) =>
         detail.clips.some((clip) => clip.id === current)
           ? current
@@ -1490,7 +1519,7 @@ export function CuttingRoom() {
               <p className="eyebrow">Long-form in. Signal out.</p>
               <h2>Not more content.<br />The right <em>moment.</em></h2>
               <p>
-                Bring one film. Cutroom maps the real captions, ranks up to ten complete ideas, and frames your choice for a vertical feed.
+                Paste a video link to rank up to 20 highlights. Watch the original moments, then render your favorites with captions and vertical framing.
               </p>
               <div className="flow-line">
                 <span>01 / Listen</span><i />

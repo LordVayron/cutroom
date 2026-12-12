@@ -35,7 +35,11 @@ Render jobs are also keyed by renderer version. Render-all uses one generation-a
 
 ## Provider seams
 
-`TranscriptProvider` and `ClipRanker` are small protocol contracts. YouTube sources preserve JSON3 word offsets while removing speaker-control marks and overlapping rolling-caption repeats. Local uploads are split into ten-minute mono audio chunks and request word- and segment-level speech timestamps. Word timings are stored with each readable transcript passage, so ranking still operates on complete ideas while rendering uses the precise speech timeline. A deterministic pass proposes non-overlapping windows and rejects sponsor language, then Sol makes the editorial selection and writes clean titles. If Sol is unavailable, the deterministic shortlist remains usable; uploads fail clearly when no transcription credential is configured rather than inventing transcript text.
+`TranscriptProvider` and `ClipRanker` are small protocol contracts. YouTube sources preserve JSON3 word offsets while removing speaker-control marks and overlapping rolling-caption repeats. Local uploads are split into ten-minute mono audio chunks and request word- and segment-level speech timestamps. Word timings are stored with each readable transcript passage, so ranking still operates on complete ideas while rendering uses the precise speech timeline. Analysis cache v2 uses timed passages spanning 18–55 seconds for ordinary clips.
+It favors sentence endings and pauses near 35 seconds, avoids gaps over four seconds,
+and filters explicit sponsor cues. Sol can select fewer candidates than requested.
+A second similarity pass suppresses close repeats within a batch, exempting series parts.
+No provider is required for deterministic selection from usable captions. If Sol is unavailable, the deterministic shortlist remains usable; uploads fail clearly when no transcription credential is configured rather than inventing transcript text.
 
 Long series candidates are evaluated separately and are deliberately rare: Sol may select at most one compelling sustained scene per analysis and split it into three or four transcript-aligned parts. Every part counts against the requested clip total.
 

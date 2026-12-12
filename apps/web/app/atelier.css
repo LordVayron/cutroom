@@ -216,3 +216,15 @@ button:disabled { cursor: not-allowed; }
 @media (max-width: 900px) { .app-shell { grid-template-columns: 180px minmax(0, 1fr); } .brand { font-size: 17px; } .workspace-grid { grid-template-columns: minmax(0, 1fr); } .preview-panel { width: 100%; max-width: 410px; margin-inline: auto; } .topbar { align-items: flex-start; flex-direction: column; gap: 18px; } .status-rail { overflow-x: auto; } .welcome-grid { grid-template-columns: 1fr; gap: 45px; } .director-grid { grid-template-columns: 280px minmax(0, 1fr); } }
 @media (max-width: 680px) { .app-shell { margin: 0; border-radius: 0; grid-template-columns: minmax(0, 1fr); } .sidebar { position: relative; top: 0; height: auto; padding: 20px; border-right: 0; border-bottom: 1px solid #604255; } .brand span, .project-nav button b, .project-nav button i { display: block; } .new-project { margin-top: 20px; } .project-nav { max-height: 260px; margin: 22px 0 0; } .sidebar-note { display: none; } .main-stage { padding: 22px 16px; } .clip-copy strong { font-size: 14px; } .clip-card { grid-template-columns: 22px minmax(0, 1fr) 40px; gap: 7px; padding-inline: 10px; } .score { width: 38px; height: 38px; } .director-grid { grid-template-columns: 1fr; } .director-monitor { display: block; padding: 20px; } .director-phone { max-width: 240px; } .director-panel-body { padding-inline: 18px; } .director-tabs b { font-size: 16px; } .director-modal, .calendar-modal, .source-modal, .brand-folder-modal { border-radius: 16px; } .topbar-meta { justify-content: flex-start; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; } }
+
+.source-options { margin-top: 20px; border-block: 1px solid #65485f; }
+.source-options summary { padding: 16px 0; cursor: pointer; color: #e8d4e1; font-size: 14px; }
+.source-options[open] { padding-bottom: 20px; }
+.source-form input::placeholder { color: #ab96a7; }
+.phone-frame.source-review { aspect-ratio: 16 / 9; }
+.source-review video { object-fit: contain; }
+.review-nav { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
+.review-nav span { font: 11px var(--mono); color: #e8d4e1; }
+.review-nav button { padding: 9px 8px; border: 1px solid #79516e; border-radius: 8px; font-size: 12px; color: var(--paper); }
+.review-nav button:hover:enabled { background: #71466a; }
+.review-nav button:disabled { opacity: .42; }

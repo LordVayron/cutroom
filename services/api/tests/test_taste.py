@@ -70,3 +70,13 @@ def test_feedback_changes_learning_digest() -> None:
 
     assert "too_generic" in learned
     assert learning_digest(empty, []) != learning_digest(learned, [])
+
+
+def test_repeated_story_in_the_same_batch_leaves_room_for_a_new_topic():
+    first, a = _candidate("Café de montaña", "Cultivar café requiere sombra y paciencia.")
+    repeat, b = _candidate(first.title, a.text, 30)
+    fresh, c = _candidate("Lunar tides", "The moon moves oceans through gravity.", 60)
+    accepted, repeats = filter_duplicate_candidates([first, repeat, fresh], [a, b, c], [], 2)
+    assert accepted == [first, fresh]
+    assert repeats[0][0] == repeat
+    assert "café" in concept_signature(first.title)

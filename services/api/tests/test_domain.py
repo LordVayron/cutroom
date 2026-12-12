@@ -634,3 +634,22 @@ def test_director_controls_how_many_words_appear_together() -> None:
 
     assert "THREE" not in compact[0][2]
     assert "THREE" in roomy[0][2]
+
+
+def test_highlights_follow_short_cues_to_a_payoff():
+    cues = [TimedText(i, i + 1, "small steps") for i in range(38)]
+    cues[0] = TimedText(0, 1, "Why did we lose the race?")
+    cues[31] = TimedText(31, 32, "We skipped the final practice.")
+    result = rank_candidates(cues, limit=1)
+    assert (result[0].start_seconds, result[0].end_seconds) == (0, 32)
+
+
+def test_ad_and_long_silence_do_not_fill_the_quota():
+    speech = "A useful lesson about building a business and learning from mistakes. " * 2
+    cues = [
+        TimedText(0, 10, speech),
+        TimedText(10, 24, "This episode is sponsored by a company."),
+        TimedText(40, 52, speech),
+        TimedText(65, 76, speech),
+    ]
+    assert not rank_candidates(cues)
