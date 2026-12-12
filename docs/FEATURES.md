@@ -1,6 +1,10 @@
 # Current feature status
 
-Updated for the 2026-10-19 source release.
+Local 0.2.0 candidate. Paste a supported video URL and select Find highlights.
+A blank title uses video metadata or the upload filename. Open Episode title & styling
+to override the defaults. Brand PNGs are optional. Review original footage with
+Previous and Next before rendering. Source playback depends on browser codec support.
+Only rendered previews include the final crop, edits, captions and watermark.
 
 ## Available
 

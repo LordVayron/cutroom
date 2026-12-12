@@ -173,8 +173,11 @@ export const api = {
   layout: (projectId: string, clipId: string, start: number, end: number) =>
     request<LayoutReport>(`/api/projects/${projectId}/clips/${clipId}/layout?start_seconds=${start}&end_seconds=${end}`),
   brandFolders: () => request<BrandFolder[]>("/api/brand-folders"),
-  createBrandFolder: (form: FormData) =>
-    request<BrandFolder>("/api/brand-folders", { method: "POST", body: form }),
+  createBrandFolder: (form: FormData) => {
+    const watermark = form.get("watermark");
+    if (watermark instanceof File && !watermark.name) form.delete("watermark");
+    return request<BrandFolder>("/api/brand-folders", { method: "POST", body: form });
+  },
   projects: () => request<ProjectSummary[]>("/api/projects"),
   project: (id: string) => request<Project>(`/api/projects/${id}`),
   retry: (id: string) => request<Project>(`/api/projects/${id}/retry`, { method: "POST" }),

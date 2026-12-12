@@ -50,7 +50,7 @@ class PermanentPipelineError(ValueError):
 
 
 logger = logging.getLogger(__name__)
-ANALYSIS_CACHE_VERSION = 1
+ANALYSIS_CACHE_VERSION = 2
 SPEAKER_TRACKING_VERSION = 3
 
 
@@ -263,10 +263,12 @@ async def process_ingest(session: AsyncSession, project_id: str) -> None:
     project_dir = settings.storage_path / project.id
     project_dir.mkdir(parents=True, exist_ok=True)
     if project.source_url:
-        source_path = await download_source(
+        source_path, episode_title = await download_source(
             project.source_url, project_dir, settings.ingest_max_height
         )
         project.source_path = str(source_path)
+        if episode_title and project.title == f"Episode · {project.id[:8]}":
+            project.title = episode_title
     if not project.source_path:
         raise ValueError("Project has no source media")
     source = Path(project.source_path)
@@ -422,8 +424,8 @@ async def process_score(session: AsyncSession, project_id: str) -> None:
         logger.info("Analysis cache hit for project %s", project.id)
     if not ranked:
         raise PermanentPipelineError(
-            "No unused moments remain for this clip count. The clip-memory database prevented "
-            "duplicate or overlapping selections."
+            "No fresh moments found. Try another episode or check that the source has "
+            "enough timed speech outside previously selected ranges."
         )
     if any(item.end_seconds - item.start_seconds > MAX_CLIP_SECONDS for item in ranked):
         raise PermanentPipelineError(

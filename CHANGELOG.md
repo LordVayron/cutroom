@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 — Unreleased
+
+- Start from a video link, inherit the episode title and review source footage before rendering.
+- Score variable-duration passages, favor answers and clean endings, and filter repeated stories.
+- Keep editorial selections when fewer strong moments are available than requested.
+
+### Fixed
+
+- Allow brand folders to be created without a watermark and label the upload as optional.
+
 ## 0.1.1 — 2026-10-23
 
 ### Fixed

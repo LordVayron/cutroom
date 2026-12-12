@@ -59,7 +59,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="Video Clip Factory API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Video Clip Factory API", version="0.2.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in settings.cors_origins.split(",")],
@@ -396,7 +396,7 @@ async def create_brand_folder(
     caption_accent: str = Form("#D8E25B"),
     watermark_position: str = Form("upper-right"),
     watermark_size_percent: int = Form(18, ge=8, le=35),
-    watermark: UploadFile | None = File(None),
+    watermark: UploadFile | str | None = File(None),
     session: AsyncSession = Depends(get_session),
 ) -> BrandFolderOut:
     clean_name = name.strip()
@@ -424,7 +424,10 @@ async def create_brand_folder(
     )
     session.add(folder)
     await session.flush()
-    if watermark:
+    if isinstance(watermark, str):
+        if watermark:
+            raise HTTPException(status_code=415, detail="Watermark must be a valid PNG image")
+    elif watermark and (watermark.filename or watermark.size):
         contents = await watermark.read(10 * 1024 * 1024 + 1)
         if len(contents) > 10 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Watermark PNG must be 10 MB or smaller")
@@ -452,7 +455,7 @@ async def brand_folder_watermark(
 
 @app.post("/api/projects", response_model=ProjectOut, status_code=status.HTTP_202_ACCEPTED)
 async def create_project(
-    title: str = Form(..., min_length=1, max_length=200),
+    title: str = Form("", max_length=200),
     source_url: str | None = Form(None),
     clip_count: int = Form(10, ge=1, le=20),
     caption_motion: str = Form("pulse"),
@@ -504,6 +507,10 @@ async def create_project(
     )
     session.add(project)
     await session.flush()
+
+    if not project.title:
+        filename = Path(file.filename or "").stem.strip() if file else ""
+        project.title = filename[:200] or f"Episode · {project.id[:8]}"
 
     if file:
         extension = Path(file.filename or "source.mp4").suffix.lower() or ".mp4"

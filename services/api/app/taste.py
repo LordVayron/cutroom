@@ -81,7 +81,7 @@ class FeedbackSignal:
 def _tokens(text: str) -> list[str]:
     return [
         token
-        for token in re.findall(r"[a-z0-9']+", text.lower())
+        for token in re.findall(r"[^\W_]+(?:'[^\W_]+)*", text.casefold())
         if len(token) > 2 and token not in STOP_WORDS
     ]
 
@@ -123,6 +123,7 @@ def filter_duplicate_candidates(
 ) -> tuple[list[Candidate], list[tuple[Candidate, ConceptMemory, float]]]:
     accepted: list[Candidate] = []
     rejected: list[tuple[Candidate, ConceptMemory, float]] = []
+    batch: list[ConceptMemory] = []
     for candidate in candidates:
         signature = concept_signature(
             f"{candidate.title} {candidate.rationale}", candidate_text(candidate, transcript)
@@ -135,10 +136,18 @@ def filter_duplicate_candidates(
             key=lambda item: item[1],
             default=None,
         )
+        if not candidate.series_id and (not match or match[1] < threshold):
+            match = next(
+                ((prior, score) for prior in batch
+                 if (score := concept_similarity(signature, prior.signature)) >= 0.78),
+                None,
+            )
         if match and match[1] >= threshold:
             rejected.append((candidate, match[0], match[1]))
             continue
         accepted.append(candidate)
+        if not candidate.series_id:
+            batch.append(ConceptMemory("", "", candidate.title, signature))
         if len(accepted) >= limit:
             break
     return accepted, rejected

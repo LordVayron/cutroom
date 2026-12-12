@@ -76,6 +76,7 @@ MAX_CLIP_SECONDS = 120
 
 
 HOOK_WORDS = {
+    "cambio", "error", "verdad", "problema", "nunca", "cómo", "aprendí", "porque",
     "actually",
     "because",
     "but",
@@ -102,6 +103,7 @@ HOOK_WORDS = {
 }
 
 PROMO_PHRASES = {
+    "sponsored by", "use code ", "patrocinado por", "código de descuento",
     "brought to you",
     "check out",
     "discount code",
@@ -113,6 +115,7 @@ PROMO_PHRASES = {
 }
 
 STRONG_PHRASES = {
+    "me di cuenta", "el problema es", "la verdad es", "por qué",
     "changed my life",
     "here's the thing",
     "i learned",
@@ -140,7 +143,7 @@ def _title_for(text: str, start: float) -> str:
     sentence = max(sentences, key=sentence_value)
     words = sentence.replace("?", "").replace("!", "").split()
     title = " ".join(words[:10]).strip(".,:;—\"'")
-    return title or f"Moment at {int(start)}s"
+    return title[:160] or f"Moment at {int(start)}s"
 
 
 def ranges_overlap(
@@ -163,14 +166,32 @@ def rank_candidates(
 
     scored: list[Candidate] = []
     excluded_ranges = excluded_ranges or []
-    for index, _segment in enumerate(segments):
-        window = segments[index : index + 4]
-        start = window[0].start_seconds
-        end = min(window[-1].end_seconds, start + STANDARD_CLIP_MAX_SECONDS)
-        if end - start < 18:
+    for index, segment in enumerate(segments):
+        start = segment.start_seconds
+        # Caption providers split speech at different intervals. Prefer a sentence
+        # or breath near 35 seconds, without crossing a break or a previous cut.
+        endings = []
+        for stop in range(index, len(segments)):
+            item = segments[stop]
+            span = item.end_seconds - start
+            if span > STANDARD_CLIP_MAX_SECONDS:
+                break
+            if stop > index and item.start_seconds - segments[stop - 1].end_seconds > 4:
+                break
+            if ranges_overlap(start, item.end_seconds, excluded_ranges, padding=3):
+                break
+            if span < 18:
+                continue
+            pause = (stop + 1 == len(segments)
+                     or segments[stop + 1].start_seconds - item.end_seconds >= 0.5)
+            line = item.text.rstrip()
+            boundary = 14 if line.endswith((".", "!", "。", "！")) else 0
+            endings.append((boundary + 6 * pause - abs(span - 35), stop))
+        if not endings:
             continue
-        if ranges_overlap(start, end, excluded_ranges, padding=3):
-            continue
+        _, last = max(endings)
+        window = segments[index : last + 1]
+        end = window[-1].end_seconds
         text = " ".join(item.text for item in window)
         normalized = re.sub(r"\s+", " ", text).strip()
         lowered = normalized.lower()
@@ -181,6 +202,16 @@ def rank_candidates(
         hook_hits = len(words & HOOK_WORDS)
         strong_hits = sum(phrase in lowered for phrase in STRONG_PHRASES)
         promo_hits = sum(phrase in lowered for phrase in PROMO_PHRASES)
+        if any(marker in lowered for marker in (
+            "sponsored by", "brought to you by", "promo code", "discount code",
+            "patrocinado por", "código de descuento",
+        )):
+            continue
+        opening = " ".join(word_list[:12]).strip("¿¡")
+        early_hook = bool(set(opening.split()) & HOOK_WORDS or "?" in normalized[:75])
+        answered = "?" in normalized and len(normalized.split("?", 1)[1].split()) >= 10
+        clean_start = (index == 0 or segments[index - 1].text.rstrip().endswith((".", "!", "?"))
+                       or start - segments[index - 1].end_seconds >= 0.5)
         punctuation = int("?" in normalized) + int("!" in normalized)
         duration = end - start
         words_per_second = len(word_list) / duration
@@ -192,20 +223,24 @@ def rank_candidates(
             + min(strong_hits, 3) * 0.055
             + min(punctuation, 2) * 0.035
             + int(any(character.isdigit() for character in normalized)) * 0.025
-            + int(normalized.rstrip().endswith((".", "?", "!"))) * 0.035
+            + early_hook * 0.045 + answered * 0.05 + clean_start * 0.04
+            + normalized.endswith((".", "!")) * 0.035
+            - normalized.endswith(("?", ",", "…")) * 0.09
             + pace_score * 0.07
             + diversity * 0.08
             - promo_hits * 0.32
         )
         score = round(max(0.05, min(0.97, score)), 2)
         signals = []
-        if "?" in normalized:
-            signals.append("question-led")
+        if answered:
+            signals.append("question followed by an explanation")
+        elif early_hook:
+            signals.append("early hook")
         if strong_hits:
             signals.append(f"{strong_hits} strong phrase{'s' if strong_hits != 1 else ''}")
         if hook_hits:
             signals.append(f"{hook_hits} hook term{'s' if hook_hits != 1 else ''}")
-        if normalized.rstrip().endswith((".", "?", "!")):
+        if normalized.endswith((".", "!")):
             signals.append("complete thought")
         rationale = "; ".join(signals[:3]) or "clear, self-contained passage"
         title = _title_for(normalized, start)
