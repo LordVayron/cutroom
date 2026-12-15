@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer, selectinload
 
-from app import broll, social, stock, timeline
+from app import broll, delivery, social, stock, timeline
 from app.config import settings
 from app.db import get_session
 from app.domain import (
@@ -76,7 +76,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await asyncio.gather(task, return_exceptions=True)
 
 
-app = FastAPI(title="Video Clip Factory API", version="0.11.1", lifespan=lifespan)
+app = FastAPI(title="Video Clip Factory API", version="0.12.0", lifespan=lifespan)
 app.include_router(audience_router)
 app.include_router(social.router)
 app.include_router(broll.router)
@@ -1261,23 +1261,47 @@ async def export_cover(
     )
 
 
+def check_download(clip):
+    if (not clip or not clip.is_current or clip.status not in {"rendered", "approved"}
+            or (clip.quality_status not in {"passed", "warning"}
+                and not (clip.status == "approved" and clip.quality_status == "not_checked"))
+            or clip.render_version < MIN_PLAYABLE_RENDER_VERSION or not clip.render_path):
+        raise HTTPException(409, "Render and pass quality checks before downloading.")
+    if not Path(clip.render_path).is_file():
+        raise HTTPException(404, "Rendered clip file is missing")
+
+
 @app.get("/api/clips/{clip_id}/export")
 async def export_clip(clip_id: str, session: AsyncSession = Depends(get_session)) -> FileResponse:
-    clip = await session.get(Clip, clip_id)
-    if (
-        not clip
-        or clip.status != "approved"
-        or clip.render_version < MIN_PLAYABLE_RENDER_VERSION
-        or not clip.render_path
-    ):
-        raise HTTPException(status_code=409, detail="Approve the rendered clip before export")
-    if not Path(clip.render_path).exists():
-        raise HTTPException(status_code=404, detail="Rendered clip file is missing")
-    return FileResponse(
-        clip.render_path,
-        media_type="video/mp4",
-        filename=f"clip-{clip.id}.mp4",
-    )
+    clip = await session.scalar(select(Clip).join(Project, Clip.project_id == Project.id).where(
+        Clip.id == clip_id, Project.deleted.is_(False)))
+    check_download(clip)
+    return FileResponse(clip.render_path, media_type="video/mp4",
+                        filename=delivery.stem(clip.title) + ".mp4")
+
+
+@app.get("/api/projects/{project_id}/delivery/{mode}")
+async def deliver(project_id: str, mode: str, ids: str,
+                  session: AsyncSession = Depends(get_session)):
+    keys = ids.split(",")
+    if (mode not in {"caption", "merge", "zip"} or len(keys) > 50
+            or len(set(keys)) != len(keys)
+            or (mode == "merge" and len(keys) != 2)
+            or (mode == "caption" and len(keys) > 2)):
+        raise HTTPException(422, "Invalid clip selection")
+    project = await load_project(session, project_id, preview=True)
+    if project.deleted:
+        raise HTTPException(404, "Project not found")
+    by_id = {c.id: c for c in project.clips}
+    clips = [by_id.get(key) for key in keys]
+    for clip in clips:
+        check_download(clip)
+    if mode == "caption":
+        if len(keys) == 2:
+            return delivery.combined_caption(clips, project.transcript)
+        return delivery.caption(clips[0], project.transcript)
+    await session.close()
+    return await asyncio.to_thread(delivery.package, clips, project.transcript, mode == "merge")
 
 
 CREATIVE_STYLES = {

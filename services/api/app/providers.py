@@ -439,6 +439,11 @@ class AIClipRanker:
                 instructions=(
                     "You are a ruthless senior short-form podcast editor. Select the strongest "
                     f"up to {self.limit} clips. Return fewer if the rest are weak or repetitive. "
+                    "Compare the first spoken sentence and last sentence of each option. "
+                    "Prefer a specific dilemma, surprising demonstration, candid confession "
+                    "or useful counterexample with a satisfying answer inside the cut. "
+                    "Choose distinct stories over repeated claims. Penalize vague pronouns, "
+                    "unanswered setups and hype without evidence. "
                     "Read the episode map first. Check each candidate against the whole "
                     "discussion. Compare the setup, follow-up and possible corrections. "
                     "Reject excerpts contradicted by later evidence. Distinguish a genuine "

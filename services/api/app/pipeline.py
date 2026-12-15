@@ -56,7 +56,7 @@ class PermanentPipelineError(ValueError):
 
 
 logger = logging.getLogger(__name__)
-ANALYSIS_CACHE_VERSION = 6
+ANALYSIS_CACHE_VERSION = 7
 SPEAKER_TRACKING_VERSION = 6
 
 

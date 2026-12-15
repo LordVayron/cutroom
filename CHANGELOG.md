@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.0 — Unreleased
+
+- Download quality-checked MP4s by title, copy titles, join two finished cuts or collect selected clips and local social captions in a ZIP. Keep feedback optional.
+- Favor resolved stories and distinct topics during transcript ranking.
+
 ## 0.11.1 — Unreleased
 
 - Check local IPv4 endpoints directly in the Windows launcher. Reuse a running stack only when all five services are up and configuration metadata is unchanged.

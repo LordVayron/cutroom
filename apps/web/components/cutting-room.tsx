@@ -18,7 +18,8 @@ import { FootageLibrary } from "./footage";
 import { fitTimeline, ms, nextVisible } from "@/lib/timeline";
 import { Timeline } from "./timeline";
 import { Audience, Social } from "./audience";
-import { ArrowIcon, DownloadIcon, PlusIcon } from "./icons";
+import { ArrowIcon, PlusIcon } from "./icons";
+import { Delivery } from "./delivery";
 import { RenderProgress } from "./render-progress";
 
 function Waveform({ seed = 1 }: { seed?: number }) {
@@ -1242,6 +1243,7 @@ function ProjectWorkspace({
           <span>{selectedClip?.render_url ? "Rendered clip" : "Original footage"} · {project.platform}</span>
           <span className={`status-pill ${previewStatus}`}>{previewStatus}</span>
         </div>
+        {selectedClip && <Delivery project={project} clip={selectedClip} />}
         <div className={`phone-frame ${selectedClip?.render_url ? "" : "source-review"} ${project.platform === "linkedin" ? "platform-linkedin" : ""}`}>
           {selectedClip?.render_url ? (
             <video
@@ -1388,7 +1390,7 @@ function ProjectWorkspace({
                 onClick={() => openDecision("approved")}
                 disabled={busy || !["passed", "warning"].includes(selectedClip.quality.status)}
               >
-                <span>Approve final</span>
+                <span>Approve & teach (optional)</span>
                 <ArrowIcon />
               </button>
               <button className="reject-action" onClick={() => openDecision("rejected")} disabled={busy}>
@@ -1471,15 +1473,9 @@ function ProjectWorkspace({
             </details>
           )}
           {selectedClip?.status === "approved" && (
-            <a className="primary-action" href={`${API_URL}/api/clips/${selectedClip.id}/export`}>
-              <span>Export MP4</span>
-              <DownloadIcon />
-            </a>
-          )}
-          {selectedClip?.status === "approved" && (
             <details className="layout-report">
               <summary>Create a platform edition</summary>
-              <p>Open a separate cut with the same edits and branding. Render and approve it before export.</p>
+              <p>Open a separate cut with the same edits and branding. Render it to download.</p>
               {(["reels", "tiktok", "shorts", "linkedin"] as const).filter((p) => p !== project.platform).map((p) => (
                 <button type="button" className="edition-action" disabled={busy} key={p} onClick={async () => {
                   setBusy(true);

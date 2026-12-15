@@ -155,6 +155,44 @@ def ranges_overlap(
     )
 
 
+PAYOFF = re.compile(
+    r"\b(?:that.s why|the result|turned out|finally|the lesson|we learned|it worked|"
+    r"so we|instead we|al final|por eso|aprend[ií]mos|la lecci[oó]n|result[oó] que|"
+    r"el resultado|funcion[oó])\b", re.I,
+)
+STAKES = re.compile(
+    r"\b(?:lost|risked|failed|afraid|fired|cost us|mistake|nearly|wrong|"
+    r"perd[ií]|perdimos|riesgo|miedo|error|fracaso|equivoqu[eé])\b", re.I,
+)
+DEPENDENT = re.compile(
+    r"^(?:as i said|like i said|that thing|and then|you know|como dije|y entonces)\b", re.I,
+)
+
+
+def story_strength(text: str) -> tuple[float, list[str]]:
+    words = text.split()
+    opening = " ".join(words[:18])
+    closing = " ".join(words[len(words) // 2:])
+    complete = text.endswith((".", "!", "。", "！"))
+    stakes = bool(STAKES.search(opening))
+    payoff = complete and bool(PAYOFF.search(closing))
+    evidence = bool(re.search(r"\d+[%$]?|\b(?:doubled|halved|duplicamos)\b", closing))
+    delta = 0.04 * stakes - 0.06 * bool(DEPENDENT.match(text))
+    reasons = []
+    if payoff:
+        delta += 0.055 + 0.045 * stakes + 0.025 * evidence
+        reasons.append("stakes and resolution" if stakes else "explicit takeaway")
+    if "?" in opening and complete and len(text.split("?", 1)[1].split()) >= 10:
+        delta += 0.04
+        reasons.append("opening question with follow-through")
+    if "?" in text and len(text.rsplit("?", 1)[1].split()) < 5:
+        delta -= 0.085
+    trigrams = list(zip(words, words[1:], words[2:], strict=False))
+    if trigrams and len(set(trigrams)) < 0.65 * len(trigrams):
+        delta -= 0.09
+    return delta, reasons
+
+
 def rank_candidates(
     segments: list[TimedText],
     limit: int = 10,
@@ -190,6 +228,14 @@ def rank_candidates(
                 boundary -= 15
             if line.endswith((",", ":", "—", "…")):
                 boundary -= 12
+            if boundary > 0 and PAYOFF.search(line):
+                boundary += 12
+            elif boundary > 0 and stop + 1 < len(segments):
+                following = segments[stop + 1]
+                if (following.end_seconds - start <= STANDARD_CLIP_MAX_SECONDS
+                        and following.start_seconds - item.end_seconds < 2
+                        and PAYOFF.search(following.text)):
+                    boundary -= 8
             endings.append((boundary + 6 * pause - abs(span - 35), stop))
         if not endings:
             continue
@@ -234,8 +280,10 @@ def rank_candidates(
             + diversity * 0.08
             - promo_hits * 0.32
         )
-        score = round(max(0.05, min(0.97, score)), 2)
-        signals = []
+        delta, signals = story_strength(normalized)
+        # Retain headroom for personalization even on keyword-heavy passages.
+        raw = score + delta
+        score = round(max(0.05, min(0.96, raw - 0.65 * max(0, raw - 0.8))), 3)
         if answered:
             signals.append("question followed by an explanation")
         elif early_hook:

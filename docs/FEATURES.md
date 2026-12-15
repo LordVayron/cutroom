@@ -132,3 +132,14 @@ Do not promise virality, restored resolution, perfect speakers, or live publishi
 
 Existing compatible v19 files remain playable/approvable/exportable. Edits still
 invalidate their media; new requests use v32.
+
+### Download and combine
+
+Download current renders with passing or warning QC directly. Approval is optional
+for downloads and still records brand preferences. Select up to 50 ready clips
+from the episode for a ZIP with matching MP4 and TXT names. Merge two ready
+clips in source order into one downloaded MP4. The join preserves the rendered
+sections including any overlap, and does not create an editable project.
+Social drafts combine the title, transcript excerpts and keywords locally on
+request. Copy edits before switching clips. No publishing or provider call occurs.
+New analyses weigh stakes, resolution and repeated phrases before final selection.
