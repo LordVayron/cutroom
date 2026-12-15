@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.1 — Unreleased
+
+- Update Next.js, multipart parsing, test tooling and transitive web dependencies to address dependency advisories.
+
 ## 0.10.0 — 2026-12-14
 
 - Queue up to ten podcast links and render ranked highlights automatically.
