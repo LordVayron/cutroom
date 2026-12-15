@@ -545,7 +545,9 @@ def test_silence_removal_keeps_short_natural_pauses() -> None:
         pause_padding=0.1,
     )
 
-    assert keep == pytest.approx([(0.0, 2.1), (2.9, 5.1), (5.4, 8.0)])
+    expected = [(0.0, 2.1), (2.9, 5.1), (5.4, 8.0)]
+    for actual, interval in zip(keep, expected, strict=True):
+        assert actual == pytest.approx(interval)
     assert sum(end - start for start, end in keep) == pytest.approx(6.9)
 
 

@@ -1,6 +1,6 @@
 {
   "name": "clip-factory-web",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -10,7 +10,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "next": "16.3.5",
+    "next": "16.5.1",
     "react": "19.1.1",
     "react-dom": "19.1.1"
   },
@@ -20,9 +20,9 @@
     "@types/react": "19.1.12",
     "@types/react-dom": "19.1.9",
     "eslint": "9.39.5",
-    "eslint-config-next": "16.3.5",
+    "eslint-config-next": "16.5.1",
     "jsdom": "26.1.0",
     "typescript": "5.9.2",
-    "vitest": "4.1.11"
+    "vitest": "4.1.12"
   }
 }
