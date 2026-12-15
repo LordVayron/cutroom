@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.1 — Unreleased
+
+- Check local IPv4 endpoints directly in the Windows launcher. Reuse a running stack only when all five services are up and configuration metadata is unchanged.
+
 ## 0.11.0 — Unreleased
 
 - Serve the prebuilt editor and skip unused transcript and cache data during preview.

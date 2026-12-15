@@ -103,3 +103,11 @@ authorization. Disconnect removes the local association and its counts.
 After three eligible results with at least 100 views each (or separately
 100 impressions each), engagement can inform future rankings. Missing counts
 are excluded. [Buffer metrics documentation](https://developers.buffer.com/examples/get-post-metrics.html).
+
+### Windows launcher
+
+The launcher opens localhost in the browser and checks readiness over IPv4.
+It skips Compose startup when the API and editor respond, all five services
+are running and the local configuration file sizes and timestamps are unchanged.
+Use `scripts/Start-VideoClipFactory.ps1 -ForceRefresh` after changing shell
+variables or replacing configuration files while preserving their metadata.

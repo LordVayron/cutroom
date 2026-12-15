@@ -76,7 +76,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await asyncio.gather(task, return_exceptions=True)
 
 
-app = FastAPI(title="Video Clip Factory API", version="0.11.0", lifespan=lifespan)
+app = FastAPI(title="Video Clip Factory API", version="0.11.1", lifespan=lifespan)
 app.include_router(audience_router)
 app.include_router(social.router)
 app.include_router(broll.router)
