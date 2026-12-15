@@ -22,6 +22,7 @@ from app.domain import (
     clean_caption_text,
     require_transition,
 )
+from app.editorial import balanced_feedback, shortlist_stories
 from app.layout import analyze_layout
 from app.media import (
     CURRENT_RENDER_VERSION,
@@ -55,8 +56,8 @@ class PermanentPipelineError(ValueError):
 
 
 logger = logging.getLogger(__name__)
-ANALYSIS_CACHE_VERSION = 5
-SPEAKER_TRACKING_VERSION = 5
+ANALYSIS_CACHE_VERSION = 6
+SPEAKER_TRACKING_VERSION = 6
 
 
 def store_hook_repair(
@@ -362,7 +363,8 @@ async def process_score(session: AsyncSession, project_id: str) -> None:
             .join(Project, Clip.project_id == Project.id)
             .where(Clip.feedback_decision.is_not(None), Project.deleted.is_(False),
                    Project.brand_folder_id == project.brand_folder_id)
-            .order_by(Clip.feedback_at)
+            .order_by(Clip.feedback_at.desc().nullslast(), Clip.id)
+            .limit(100)
         )
     )
     feedback_signals = [
@@ -372,7 +374,7 @@ async def process_score(session: AsyncSession, project_id: str) -> None:
             title=clip.title,
             detail=clip.feedback_detail or "",
         )
-        for clip in feedback_rows
+        for clip in reversed(feedback_rows)
     ]
     memory_rows = (
         await session.execute(
@@ -380,6 +382,8 @@ async def process_score(session: AsyncSession, project_id: str) -> None:
             .join(Project, Clip.project_id == Project.id)
             .where(
                 Clip.project_id != project.id,
+                Project.deleted.is_(False),
+                Project.brand_folder_id == project.brand_folder_id,
                 or_(Clip.feedback_decision == "approved", Clip.status == "approved"),
             )
             .order_by(Clip.feedback_at.desc().nullslast())
@@ -396,8 +400,10 @@ async def process_score(session: AsyncSession, project_id: str) -> None:
         )
         for clip, project_title in memory_rows
     ]
-    feedback_signals.extend(await measured_feedback(session, project))
-    feedback_signals.extend(await social.social_feedback(session, project))
+    feedback_signals = balanced_feedback(
+        feedback_signals, await measured_feedback(session, project),
+        await social.social_feedback(session, project),
+    )
     profile = taste_context(feedback_signals)
     taste_digest = learning_digest(profile + repr(feedback_signals[-100:]), memories)
     await set_project_status(session, project, "scoring")
@@ -426,7 +432,7 @@ async def process_score(session: AsyncSession, project_id: str) -> None:
             ],
         )
         ranked, duplicate_matches = filter_duplicate_candidates(
-            proposed,
+            shortlist_stories(proposed, segments),
             segments,
             memories,
             project.requested_clip_count,

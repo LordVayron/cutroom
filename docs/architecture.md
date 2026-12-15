@@ -35,7 +35,7 @@ Render jobs are also keyed by renderer version. Render-all uses one generation-a
 
 ## Provider seams
 
-`TranscriptProvider` and `ClipRanker` are small protocol contracts. YouTube sources preserve JSON3 word offsets while removing speaker-control marks and overlapping rolling-caption repeats. Local uploads are split into ten-minute mono audio chunks and request word- and segment-level speech timestamps. Word timings are stored with each readable transcript passage, so ranking still operates on complete ideas while rendering uses the precise speech timeline. Analysis cache v5 uses timed passages spanning 18–55 seconds for ordinary clips.
+`TranscriptProvider` and `ClipRanker` are small protocol contracts. YouTube sources preserve JSON3 word offsets while removing speaker-control marks and overlapping rolling-caption repeats. Local uploads are split into ten-minute mono audio chunks and request word- and segment-level speech timestamps. Word timings are stored with each readable transcript passage, so ranking still operates on complete ideas while rendering uses the precise speech timeline. Analysis cache v6 uses timed passages spanning 18–55 seconds for ordinary clips.
 It favors sentence endings and pauses near 35 seconds, avoids gaps over four seconds,
 and filters explicit sponsor cues. Sol can select fewer candidates than requested.
 A second similarity pass suppresses close repeats within a batch, exempting series parts.
@@ -58,13 +58,13 @@ delivery runs. Approved clips can still be exported as MP4s.
 
 ## Current rendering and editing contracts
 
-Renderer v31 retains the decoded-frame cut prepass over the clip range. Each shot runs
+Renderer v32 retains the decoded-frame cut prepass over the clip range. Each shot runs
 the existing face/profile/body observations, speaker selector, and crop stabilizer
 independently. The composed expression switches at the new shot's first decoded
 frame instead of an approximate midpoint between tracking samples. Motion windows
 stop at the shot boundary. Constant crop runs are compacted and conditional
 selectors are balanced to bound FFmpeg parser depth without altering crop timing
-or easing. Speaker-tracking cache v5 invalidates the older map;
+or easing. Speaker-tracking cache v6 invalidates the older map;
 compatible existing exports remain playable until explicitly rerendered.
 
 Layout cache v8 combines frontal and profile detections per shot. Edge-to-edge

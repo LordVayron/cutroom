@@ -108,6 +108,61 @@ def story_context(segments, start, end, text):
     return list(evidence.values())
 
 
+CONTEXT_START = re.compile(
+    r"^(?:as i said|like i said|as we discussed|that's why|as mentioned|"
+    r"como dije|como te decía|por eso|como mencioné)\b", re.I
+)
+PROMO = re.compile(
+    r"\b(?:sponsored by|promo code|use code|link in the description|"
+    r"patrocinado por|código de descuento|enlace en la descripción)\b", re.I
+)
+
+
+def opening_style(text):
+    if "?" in text or "¿" in text:
+        return "Question"
+    if QUANTITY.search(text):
+        return "Specific figure"
+    if TURN.search(text) or CONFLICT.search(text):
+        return "Contrast"
+    if UTILITY.search(text):
+        return "Practical tip"
+    if EMOTION.search(text):
+        return "Emotion"
+    return "Direct"
+
+
+def shortlist_stories(candidates, segments):
+    """Prefer independent stories over ads, repeated lines and unresolved fragments."""
+    clean, reserve = [], []
+    for item in candidates:
+        if item.series_id:
+            clean.append(item)
+            continue
+        text = candidate_text(item, segments).strip()
+        phrases = [s.text.strip().casefold() for s in segments
+                   if s.start_seconds < item.end_seconds and s.end_seconds > item.start_seconds]
+        repeated = len(phrases) >= 4 and len(set(phrases)) <= len(phrases) / 2
+        unfinished = text.endswith((",", ":", "—", "…", "..."))
+        dependent = CONTEXT_START.search(text) and (
+            unfinished or not text.endswith((".", "!", "。", "！"))
+        )
+        if repeated or dependent or PROMO.search(text[:180]):
+            reserve.append(item)
+        elif unfinished or CONTEXT_START.search(text):
+            clean.append(replace(item, score=max(0.01, round(item.score - 0.08, 3))))
+        else:
+            clean.append(item)
+    if any(c.series_id for c in clean):
+        return clean
+    return sorted(clean, key=lambda c: -c.score) or reserve[:1]
+
+
+def balanced_feedback(manual, completion, engagement):
+    """Reserve recent editor decisions even for brands with many published cuts."""
+    return completion[-25:] + engagement[-25:] + manual[-50:]
+
+
 def personalize(candidates, segments, feedback):
     """Bound historical influence so weak passages cannot dominate a new topic."""
     votes = Counter()
@@ -159,7 +214,11 @@ def review_notes(segments, start, end, overrides=None):
         if (i and offset-start <= min(15, (end-start)*0.45) and end-offset >= 5
                 and (cues[i-1].text.rstrip().endswith((".", "?", "!"))
                      or cue.start_seconds-cues[i-1].end_seconds >= 0.4)):
-            openings.append({"at": offset, "quote": cue.text[:110]})
+            quote = cue.text.strip()
+            if (quote and not FILLER.match(quote) and not CONTEXT_START.search(quote)
+                    and not PROMO.search(quote) and cue.end_seconds <= end + 0.1):
+                openings.append({"at": offset, "quote": quote[:110],
+                                 "style": opening_style(quote)})
         number = QUANTITY.search(cue.text)
         if number:
             label = f"Show {number.group()} as a callout"
@@ -170,6 +229,17 @@ def review_notes(segments, start, end, overrides=None):
         else:
             continue
         visuals.append(dict(at=offset, label=label, quote=cue.text[:110]))
-    openings.sort(key=lambda option: -len(signals(option["quote"])))
-    return dict(notes=notes, openings=openings[:2], visuals=visuals[:3], signals=signals(text),
+    openings.sort(key=lambda option: -potential(option["quote"])["hook"])
+    choices = []
+    for option in openings:
+        if any(abs(other["at"] - option["at"]) < 1.5 or
+               other["quote"].casefold() == option["quote"].casefold() for other in choices):
+            continue
+        if not any(other["style"] == option["style"] for other in choices):
+            choices.append(option)
+    if CONTEXT_START.search(text):
+        notes.append("The opening refers to an earlier exchange. Check the setup.")
+    if PROMO.search(text[:180]):
+        notes.append("Possible sponsor read. Check before publishing.")
+    return dict(notes=notes, openings=choices[:3], visuals=visuals[:3], signals=signals(text),
                 potential=potential(text))

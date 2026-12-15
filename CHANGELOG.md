@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.0 — Unreleased
+
+- Serve the prebuilt editor and skip unused transcript and cache data during preview.
+- Limit pre-roll buffering while composing late camera changes.
+- Align confirmed camera changes with speech turns in renderer v32.
+- Prefer complete stories and offer distinct transcript openings by style.
+- Keep feedback and duplicate history within each brand. Reserve space for
+  recent editor decisions when many performance reports are available.
+- Prioritize one preview per queued episode before additional renders.
+
 ## 0.10.1 — Unreleased
 
 - Update Next.js, multipart parsing, test tooling and transitive web dependencies to address dependency advisories.

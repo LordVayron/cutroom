@@ -139,3 +139,32 @@ async def test_pair_group_and_solo_switch_on_the_original_clock(tmp_path, platfo
         "single", "(iw-ow)/2",
     )
     assert "vstack" not in single and "gblur" not in single
+
+
+@pytest.mark.asyncio
+async def test_late_scene_does_not_leak_preroll_or_drop_first_frame(tmp_path):
+    import subprocess
+
+    import numpy as np
+
+    from app import media
+
+    report = {"scenes": [
+        {"start": 0, "end": 8.1, "composition": "single"},
+        {"start": 8.1, "end": 9.3, "composition": "group"},
+        {"start": 9.3, "end": 10, "composition": "single"},
+    ]}
+    profile = media.PlatformProfile(108, 192, 0, 0, {})
+    graph = await media._layout_framing(
+        tmp_path / "unused.mp4", 0, 10, profile, report, "auto", "(iw-ow)/2"
+    )
+    assert "not(mod(n,12))" in graph
+    data = subprocess.check_output([
+        "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+        "color=black:s=320x180:r=10:d=10,drawbox=x=0:y=0:w=100:h=180:c=red:t=fill",
+        "-filter_complex", graph + "[framed]format=rgb24[out]", "-map", "[out]",
+        "-fps_mode", "passthrough", "-f", "rawvideo", "-",
+    ])
+    frames = np.frombuffer(data, dtype=np.uint8).reshape(100, 192, 108, 3)
+    red = frames[:, 96, 12, 0]
+    assert max(red[:81]) < 20 and min(red[81:93]) > 200 and max(red[93:]) < 20

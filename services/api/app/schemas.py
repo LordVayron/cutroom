@@ -80,6 +80,10 @@ class OpeningOut(BaseModel):
     quote: str
 
 
+class HookOut(OpeningOut):
+    style: str
+
+
 class VisualOut(OpeningOut):
     label: str
 
@@ -88,7 +92,7 @@ class EditorialOut(BaseModel):
     potential: dict[str, int]
     notes: list[str]
     signals: list[str]
-    openings: list[OpeningOut]
+    openings: list[HookOut]
     visuals: list[VisualOut]
 
 
