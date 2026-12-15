@@ -184,7 +184,22 @@ def personalize(candidates, segments, feedback):
         score = round(max(0.01, min(0.99, item.score + adjustment)), 3)
         reason = "; ".join([item.rationale, *cues][:3])
         ranked.append(replace(item, score=score, rationale=reason))
-    return sorted(ranked, key=lambda item: -item.score)
+    # Keep alternate topics ahead of near-verbatim repeats without deleting them.
+    seen = []
+    varied = []
+    for item in sorted(ranked, key=lambda item: -item.score):
+        words = _tokens(candidate_text(item, segments))
+        phrases = set(zip(words, words[1:], strict=False))
+        duplicate = len(phrases) >= 6 and any(
+            len(phrases & prior) / len(phrases | prior) >= 0.55 for prior in seen
+        )
+        if duplicate:
+            item = replace(item, score=round(max(0.01, item.score - 0.15), 3),
+                           rationale=item.rationale + "; similar passage")
+        else:
+            seen.append(phrases)
+        varied.append(item)
+    return sorted(varied, key=lambda item: -item.score)
 
 
 def review_notes(segments, start, end, overrides=None):

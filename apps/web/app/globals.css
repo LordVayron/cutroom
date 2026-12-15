@@ -1525,3 +1525,15 @@ button:focus-visible, a:focus-visible, input:focus-visible {
   .processing-ledger { width: 100%; }
   .processing-ledger li { grid-template-columns: 1fr; gap: 4px; text-align: center; }
 }
+
+.delivery { margin: 12px 0 16px; font-size: 13px; overflow-wrap: anywhere; }
+.delivery > div, .delivery details div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.delivery button, .delivery summary { cursor: pointer; color: inherit; background: transparent; border: 1px solid currentColor; padding: 7px 9px; border-radius: 6px; flex-shrink: 0; font: inherit; }
+.delivery summary, .delivery textarea, .delivery details button { margin: 8px 0; }
+.delivery button:hover:enabled, .delivery summary:hover { color: var(--ink); background: var(--paper); }
+.delivery button:disabled { opacity: .5; cursor: default; }
+.delivery .primary-action { margin: 10px 0; }
+.delivery textarea { width: 100%; padding: 8px; font: inherit; color: var(--ink); background: var(--paper); }
+.delivery fieldset { max-height: 210px; overflow: auto; border: 0; min-width: 0; }
+.delivery label { display: flex; gap: 8px; padding: 6px 0; cursor: pointer; }
+.delivery p, .delivery [role=status]:not(:empty) { display: block; margin-top: 8px; line-height: 1.4; }

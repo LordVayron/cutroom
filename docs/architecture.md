@@ -4,7 +4,7 @@ See FEATURES.md for the release status and SETUP.md for installation.
 
 ## First vertical slice
 
-`source + requested count -> real captions -> ranked clips -> render -> approve -> export`
+`source + requested count -> real captions -> ranked clips -> render -> quality check -> export (optional approval)`
 
 The API owns durable state. The worker owns side effects. The browser never advances processing state directly.
 
