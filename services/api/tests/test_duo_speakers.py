@@ -42,3 +42,8 @@ def test_visible_speakers_do_not_swap_panes_when_their_volume_changes():
         [9.0, 3.0, 0.1],
     ])
     assert pairs == [(0, 1)] * 3
+
+
+def test_quiet_opening_uses_upcoming_speakers_instead_of_first_two_tiles():
+    pairs = _duo_speaker_pairs([[0, 0, 0, 0], [0, 0, 6, 5], [0, 0, 6, 5]])
+    assert pairs == [(2, 3)] * 3

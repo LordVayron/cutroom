@@ -6,6 +6,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated
+from urllib.parse import urlsplit
+from uuid import NAMESPACE_URL, uuid5
 
 import aiofiles
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
@@ -15,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app import broll, social, stock, timeline
 from app.config import settings
 from app.db import get_session
 from app.domain import (
@@ -23,9 +27,17 @@ from app.domain import (
     project_status_after_clip_approval,
     require_transition,
 )
+from app.editorial import review_notes
 from app.layout import analyze_layout
-from app.media import CAPTION_WORDS_PER_PHRASE, CURRENT_RENDER_VERSION
-from app.models import BrandFolder, Clip, Project, PublicationSchedule
+from app.media import (
+    CAPTION_WORDS_PER_PHRASE,
+    CURRENT_RENDER_VERSION,
+    MIN_PLAYABLE_RENDER_VERSION,
+    PLATFORM_PROFILES,
+    shared_pair_regions,
+)
+from app.models import BrandFolder, Clip, Job, Project, PublicationSchedule, TranscriptSegment
+from app.performance import router as audience_router
 from app.quality import QUALITY_INSPECTOR_VERSION
 from app.queue import (
     create_job,
@@ -56,10 +68,18 @@ from app.taste import concept_signature
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     settings.storage_path.mkdir(parents=True, exist_ok=True)
-    yield
+    task = asyncio.create_task(social.schedule())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
-app = FastAPI(title="Video Clip Factory API", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="Video Clip Factory API", version="0.10.0", lifespan=lifespan)
+app.include_router(audience_router)
+app.include_router(social.router)
+app.include_router(broll.router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in settings.cors_origins.split(",")],
@@ -130,6 +150,7 @@ def clip_out(clip: Clip, project: Project) -> ClipOut:
         if isinstance(option, dict) and "index" in option and "label" in option
     ]
     return ClipOut(
+        render_progress=getattr(clip, "render_progress", None),
         id=clip.id,
         rank=clip.rank,
         title=clip.title,
@@ -140,9 +161,14 @@ def clip_out(clip: Clip, project: Project) -> ClipOut:
         score=clip.score,
         rationale=clip.rationale,
         status=clip.status,
+        render_version=clip.render_version or 0,
+        framing_update_available=bool(
+            clip.render_path and MIN_PLAYABLE_RENDER_VERSION <= clip.render_version
+            < CURRENT_RENDER_VERSION
+        ),
         render_url=(
             f"/api/clips/{clip.id}/media"
-            if clip.render_path and clip.render_version >= CURRENT_RENDER_VERSION
+            if clip.render_path and clip.render_version >= MIN_PLAYABLE_RENDER_VERSION
             else None
         ),
         generation=clip.generation,
@@ -150,6 +176,7 @@ def clip_out(clip: Clip, project: Project) -> ClipOut:
         series_index=clip.series_index,
         series_count=clip.series_count,
         caption_overrides=caption_overrides,
+        timeline=json.loads(getattr(clip, "timeline", None) or "[]"),
         speaker_focus=clip.speaker_focus,
         caption_position=clip.caption_position,
         caption_motion=caption_motion,
@@ -160,6 +187,7 @@ def clip_out(clip: Clip, project: Project) -> ClipOut:
         watermark_position=clip.watermark_position or project.watermark_position,
         watermark_size_percent=clip.watermark_size_percent or project.watermark_size_percent,
         edit_revision=clip.edit_revision,
+        stock=quality_payload.get("stock"),
         quality=QualityReportOut(
             status=clip.quality_status,
             score=clip.quality_score,
@@ -176,6 +204,8 @@ def clip_out(clip: Clip, project: Project) -> ClipOut:
             or "Ending analysis will run with the next render.",
         ),
         covers=covers,
+        editorial=review_notes(project.transcript, clip.start_seconds, clip.end_seconds,
+                               caption_overrides),
         feedback=FeedbackOut(
             decision=clip.feedback_decision,
             reason=clip.feedback_reason,
@@ -186,8 +216,9 @@ def clip_out(clip: Clip, project: Project) -> ClipOut:
             abs(clip.start_seconds - original_start) > 0.01
             or abs(clip.end_seconds - original_end) > 0.01
             or bool(caption_overrides)
+            or bool(getattr(clip, "timeline", None))
             or clip.speaker_focus != "auto"
-            or clip.caption_position != "lower"
+            or clip.caption_position not in {"lower", "auto"}
             or clip.caption_motion is not None
             or clip.caption_font is not None
             or clip.caption_accent is not None
@@ -260,6 +291,24 @@ async def load_project(session: AsyncSession, project_id: str) -> Project:
     )
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
+    jobs = list(await session.scalars(select(Job).where(
+        Job.project_id == project_id, Job.kind.in_(["render", "render_all"]),
+        Job.status.in_(["pending", "running"]),
+    ).order_by(Job.created_at.desc())))
+    for clip in project.clips:
+        clip.render_progress = None
+        for job in jobs:
+            progress = json.loads(job.progress or "{}")
+            matching_key = job.idempotency_key.endswith(
+                f"{clip.id}:v{CURRENT_RENDER_VERSION}:r{clip.edit_revision}"
+            )
+            if matching_key or (job.kind == "render_all" and progress.get("clip_id") == clip.id
+                                and progress.get("revision") == clip.edit_revision):
+                clip.render_progress = {
+                    **progress, "stage": progress.get("stage", "queued"),
+                    "background": job.priority < 0, "state": job.status,
+                }
+                break
     return project
 
 
@@ -458,6 +507,9 @@ async def create_project(
     title: str = Form("", max_length=200),
     source_url: str | None = Form(None),
     clip_count: int = Form(10, ge=1, le=20),
+    auto_render: Annotated[bool, Form()] = False,
+    auto_stock: Annotated[bool, Form()] = False,
+    cutaway_ids: Annotated[list[str] | None, Form()] = None,
     caption_motion: str = Form("pulse"),
     caption_font: str = Form("sans"),
     caption_accent: str = Form("#D8E25B"),
@@ -469,8 +521,18 @@ async def create_project(
 ) -> ProjectOut:
     if bool(source_url) == bool(file):
         raise HTTPException(status_code=422, detail="Provide exactly one URL or video file")
-    if source_url and not source_url.startswith(("http://", "https://")):
-        raise HTTPException(status_code=422, detail="Source URL must use http or https")
+    links = list(dict.fromkeys(line.strip() for line in (source_url or "").splitlines()
+                               if line.strip()))
+    if not file and not 1 <= len(links) <= 10:
+        raise HTTPException(422, "Enter one to ten video links, one per line.")
+    for number, link in enumerate(links, 1):
+        try:
+            url = urlsplit(link)
+            if (url.scheme not in {"http", "https"} or not url.hostname or url.username
+                    or any(char.isspace() for char in link)):
+                raise ValueError
+        except ValueError:
+            raise HTTPException(422, f"Check video link {number} before submitting.") from None
     if file and file.content_type and not file.content_type.startswith("video/"):
         raise HTTPException(status_code=415, detail="Uploaded file must be a video")
     if caption_motion not in {"clean", "pulse", "kinetic"}:
@@ -492,39 +554,47 @@ async def create_project(
             caption_font = folder.caption_font
             caption_accent = folder.caption_accent
 
-    project = Project(
-        title=title.strip(),
-        brand_folder_id=folder.id if folder else None,
-        platform=platform,
-        watermark_path=folder.watermark_path if folder else None,
-        watermark_position=folder.watermark_position if folder else "upper-right",
-        watermark_size_percent=folder.watermark_size_percent if folder else 18,
-        source_url=source_url,
-        requested_clip_count=clip_count,
-        caption_motion=caption_motion,
-        caption_font=caption_font,
-        caption_accent=caption_accent.upper(),
-    )
-    session.add(project)
-    await session.flush()
+    footage = broll.resolve_selection(cutaway_ids or [])
+    queued = []
+    for link in links or [None]:
+        project = Project(
+            title=title.strip() if len(links) <= 1 else "",
+            brand_folder_id=folder.id if folder else None,
+            platform=platform,
+            watermark_path=folder.watermark_path if folder else None,
+            watermark_position=folder.watermark_position if folder else "upper-right",
+            watermark_size_percent=folder.watermark_size_percent if folder else 18,
+            source_url=link,
+            requested_clip_count=clip_count,
+            caption_motion=caption_motion,
+            caption_font=caption_font,
+            caption_accent=caption_accent.upper(),
+        )
+        session.add(project)
+        await session.flush()
 
-    if not project.title:
-        filename = Path(file.filename or "").stem.strip() if file else ""
-        project.title = filename[:200] or f"Episode · {project.id[:8]}"
+        broll.save_selection(project.id, footage)
+        if auto_stock:
+            stock.enable(project.id)
+        if not project.title:
+            filename = Path(file.filename or "").stem.strip() if file else ""
+            project.title = filename[:200] or f"Episode · {project.id[:8]}"
 
-    if file:
-        extension = Path(file.filename or "source.mp4").suffix.lower() or ".mp4"
-        destination = settings.storage_path / project.id / f"source{extension}"
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        async with aiofiles.open(destination, "wb") as output:
-            while chunk := await file.read(1024 * 1024):
-                await output.write(chunk)
-        project.source_path = str(destination)
+        if file:
+            extension = Path(file.filename or "source.mp4").suffix.lower() or ".mp4"
+            destination = settings.storage_path / project.id / f"source{extension}"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            async with aiofiles.open(destination, "wb") as output:
+                while chunk := await file.read(1024 * 1024):
+                    await output.write(chunk)
+            project.source_path = str(destination)
 
-    job = await create_job(session, kind="ingest", project_id=project.id)
+        job = await create_job(session, kind="ingest", project_id=project.id,
+                               key_suffix="factory" if auto_render else None)
+        queued.append((project.id, job.id))
     await session.commit()
-    await notify_worker(job.id)
-    return project_out(await load_project(session, project.id))
+    await notify_worker(queued[0][1])
+    return project_out(await load_project(session, queued[0][0]))
 
 
 @app.get("/api/projects/{project_id}", response_model=ProjectOut)
@@ -560,6 +630,19 @@ def _invalidate_director_render(clip: Clip) -> None:
     clip.hook_repair_ending_note = None
 
 
+@app.get("/api/projects/{project_id}/clips/{clip_id}/waveform")
+async def waveform(project_id: str, clip_id: str, start: float, end: float,
+                   session: AsyncSession = Depends(get_session)):
+    project = await session.get(Project, project_id)
+    clip = await session.get(Clip, clip_id)
+    if (not project or not clip or clip.project_id != project_id or project.deleted
+            or not project.source_path or not Path(project.source_path).is_file()):
+        raise HTTPException(404, "Source unavailable")
+    if not (0 <= start < end <= (project.duration_seconds or 0) + 0.05 and end-start <= 120):
+        raise HTTPException(422, "Invalid waveform range")
+    return await asyncio.to_thread(timeline.peaks, project.source_path, start, end-start)
+
+
 @app.get("/api/projects/{project_id}/clips/{clip_id}/layout")
 async def inspect_source_layout(
     project_id: str, clip_id: str, start_seconds: float | None = None,
@@ -573,7 +656,13 @@ async def inspect_source_layout(
     end = clip.end_seconds if end_seconds is None else end_seconds
     if start < 0 or not 0 < end - start <= 120 or end > (project.duration_seconds or 0) + 0.05:
         raise HTTPException(status_code=422, detail="Choose a valid clip range up to 120 seconds")
-    return await asyncio.to_thread(analyze_layout, Path(project.source_path), start, end)
+    report = await asyncio.to_thread(analyze_layout, Path(project.source_path), start, end)
+    for scene in report["scenes"]:
+        if scene["composition"] == "pair" and not shared_pair_regions(
+            scene, report["width"], report["height"], PLATFORM_PROFILES[project.platform]
+        ):
+            scene["composition"] = "group"
+    return report
 
 
 @app.put(
@@ -586,6 +675,10 @@ async def update_director_cut(
     request: DirectorEditRequest,
     session: AsyncSession = Depends(get_session),
 ) -> ProjectOut:
+    if request.expected_revision is not None:
+        await session.scalar(select(Clip.id).where(
+            Clip.project_id == project_id, Clip.id == clip_id,
+        ).with_for_update())
     project = await load_project(session, project_id)
     clip = next(
         (item for item in project.clips if item.id == clip_id and item.is_current), None
@@ -621,6 +714,18 @@ async def update_director_cut(
         if cleaned != clean_caption_text(transcript_by_id[segment_id].text):
             cleaned_overrides[segment_id] = cleaned
 
+    if request.expected_revision is not None and clip.edit_revision != request.expected_revision:
+        raise HTTPException(409, "This cut changed. Reopen it before saving.")
+    spans = request.timeline
+    existing = getattr(clip, "timeline", None)
+    if spans is None and existing and (
+        clip.start_seconds != request.start_seconds or clip.end_seconds != request.end_seconds
+    ):
+        raise HTTPException(409, "Reopen the timeline before changing this trim.")
+    encoded = existing
+    if spans is not None:
+        decisions = timeline.validate(spans, request.start_seconds, request.end_seconds)
+        encoded = json.dumps(decisions, sort_keys=True) if decisions else None
     directed_start = round(request.start_seconds, 3)
     directed_end = round(request.end_seconds, 3)
     directed_accent = request.caption_accent.upper()
@@ -633,6 +738,7 @@ async def update_director_cut(
     if (
         clip.start_seconds == directed_start
         and clip.end_seconds == directed_end
+        and encoded == existing
         and _caption_overrides(clip) == cleaned_overrides
         and clip.speaker_focus == request.speaker_focus
         and clip.caption_position == request.caption_position
@@ -648,6 +754,7 @@ async def update_director_cut(
     ):
         return project_out(project)
 
+    clip.timeline = encoded
     clip.start_seconds = directed_start
     clip.end_seconds = directed_end
     clip.caption_overrides = (
@@ -719,8 +826,9 @@ async def reset_director_cut(
     clip.start_seconds = clip.original_start_seconds
     clip.end_seconds = clip.original_end_seconds
     clip.caption_overrides = None
+    clip.timeline = None
     clip.speaker_focus = "auto"
-    clip.caption_position = "lower"
+    clip.caption_position = "auto"
     clip.caption_motion = None
     clip.caption_font = None
     clip.caption_accent = None
@@ -881,7 +989,10 @@ async def render_clip(
         clip_id=clip.id,
         key_suffix=render_key,
     )
-    if existing and existing.status in {"pending", "running", "done"}:
+    if existing and existing.status in {"pending", "running"}:
+        existing.priority = 10
+        await session.commit()
+        await notify_worker(existing.id)
         return JobAccepted(job_id=existing.id, status=existing.status)
     if project.status not in {"ready", "review", "approved"}:
         raise HTTPException(status_code=409, detail="Project is not ready to render")
@@ -891,7 +1002,16 @@ async def render_clip(
         project_id=project.id,
         clip_id=clip.id,
         key_suffix=render_key,
+        priority=10,
     )
+    if job.status in {"failed", "done"}:
+        job.status = "pending"
+        job.attempt = 0
+        job.last_error = None
+        job.lock_token = None
+        job.lease_expires_at = None
+        job.progress = None
+        job.run_after = datetime.now(UTC)
     await session.commit()
     await notify_worker(job.id)
     return JobAccepted(job_id=job.id, status=job.status)
@@ -982,7 +1102,7 @@ async def approve_clip(
     if not clip or clip.status != "rendered":
         raise HTTPException(status_code=409, detail="Clip must be rendered before approval")
     if (
-        clip.render_version < CURRENT_RENDER_VERSION
+        clip.render_version < MIN_PLAYABLE_RENDER_VERSION
         or not clip.render_path
         or not Path(clip.render_path).exists()
     ):
@@ -1052,7 +1172,7 @@ async def inspect_clip_quality(
     if not clip or clip.status not in {"rendered", "approved"}:
         raise HTTPException(status_code=409, detail="Render the clip before inspection")
     if (
-        clip.render_version < CURRENT_RENDER_VERSION
+        clip.render_version < MIN_PLAYABLE_RENDER_VERSION
         or not clip.render_path
         or not Path(clip.render_path).exists()
     ):
@@ -1088,7 +1208,7 @@ async def clip_media(clip_id: str, session: AsyncSession = Depends(get_session))
     clip = await session.get(Clip, clip_id)
     if (
         not clip
-        or clip.render_version < CURRENT_RENDER_VERSION
+        or clip.render_version < MIN_PLAYABLE_RENDER_VERSION
         or not clip.render_path
         or not Path(clip.render_path).exists()
     ):
@@ -1136,7 +1256,7 @@ async def export_clip(clip_id: str, session: AsyncSession = Depends(get_session)
     if (
         not clip
         or clip.status != "approved"
-        or clip.render_version < CURRENT_RENDER_VERSION
+        or clip.render_version < MIN_PLAYABLE_RENDER_VERSION
         or not clip.render_path
     ):
         raise HTTPException(status_code=409, detail="Approve the rendered clip before export")
@@ -1147,3 +1267,102 @@ async def export_clip(clip_id: str, session: AsyncSession = Depends(get_session)
         media_type="video/mp4",
         filename=f"clip-{clip.id}.mp4",
     )
+
+
+CREATIVE_STYLES = {
+    "cutaways": {},
+    "stock": {},
+    "interview": dict(speaker_focus="auto", caption_motion="clean", caption_font="serif",
+                      caption_words_per_phrase=5, caption_size_percent=90),
+    "punchy": dict(speaker_focus="auto", caption_motion="kinetic", caption_font="sans",
+                   caption_words_per_phrase=2, caption_size_percent=120),
+    "wide": dict(speaker_focus="source", caption_motion="pulse", caption_font="mono",
+                 caption_words_per_phrase=4, caption_size_percent=95),
+}
+
+
+@app.post("/api/projects/{project_id}/clips/{clip_id}/editions/{platform}",
+          response_model=ProjectOut)
+async def create_edition(project_id: str, clip_id: str, platform: str,
+                         session: AsyncSession = Depends(get_session), style: str = "",
+                         cutaway_ids: Annotated[list[str] | None, Form()] = None):
+    if style and style not in CREATIVE_STYLES:
+        raise HTTPException(422, "Unknown creative style")
+    if platform not in PLATFORMS:
+        raise HTTPException(422, "Unknown platform")
+    project = await load_project(session, project_id)
+    if project.deleted or not project.source_path or not Path(project.source_path).is_file():
+        raise HTTPException(404, "Original media unavailable")
+    clip = await session.scalar(select(Clip).where(
+        Clip.id == clip_id, Clip.project_id == project_id, Clip.is_current.is_(True)
+    ).with_for_update().execution_options(populate_existing=True))
+    if not clip or clip.status not in {"candidate", "rendered", "approved"}:
+        raise HTTPException(409, "Choose a current clip")
+    if clip.status != "approved" and (not style or platform != project.platform):
+        raise HTTPException(409, "Approve the source cut before changing platforms")
+    key = f"cutroom:{clip.id}:{clip.edit_revision}:{platform}"
+    if style:
+        key += ":" + style
+    footage = broll.selection(project_id)
+    if style == "cutaways":
+        footage = broll.resolve_selection(cutaway_ids or [])
+        if not footage:
+            raise HTTPException(422, "Select footage to match against this clip.")
+        from app.pipeline import clip_transcript
+        cues = await clip_transcript(session, clip)
+        if not broll.plan(footage, cues, clip.start_seconds,
+                          [(0, clip.end_seconds - clip.start_seconds)]):
+            raise HTTPException(422, "No matching speech between the opening and closing beats.")
+        key += ":" + ":".join(item["id"] for item in footage)
+    edition_id = str(uuid5(NAMESPACE_URL, key))
+    existing = await session.get(Project, edition_id)
+    if existing:
+        if existing.deleted or existing.archived:
+            raise HTTPException(409, "This edition was archived or removed")
+        return project_out(await load_project(session, edition_id))
+    edition = Project(
+        id=edition_id, title=f"{(style or platform).title()} · {clip.title}"[:200],
+        status="ready",
+        platform=platform, requested_clip_count=1, analysis_generation=1,
+        **{field: getattr(project, field) for field in (
+            "brand_folder_id", "source_path", "source_url", "duration_seconds",
+            "watermark_path", "watermark_position", "watermark_size_percent",
+            "caption_motion", "caption_font", "caption_accent",
+        )},
+    )
+    corrections = _caption_overrides(clip)
+    remapped = {}
+    for line in project.transcript:
+        segment_id = str(uuid5(NAMESPACE_URL, key + ":" + line.id))
+        edition.transcript.append(TranscriptSegment(
+            id=segment_id, start_seconds=line.start_seconds, end_seconds=line.end_seconds,
+            text=line.text, word_timings=line.word_timings,
+        ))
+        if line.id in corrections:
+            remapped[segment_id] = corrections[line.id]
+    edition.clips.append(Clip(
+        rank=1, generation=1, original_start_seconds=clip.start_seconds,
+        original_end_seconds=clip.end_seconds,
+        caption_overrides=json.dumps(remapped) if remapped else None,
+        **{field: getattr(clip, field) for field in (
+            "title", "start_seconds", "end_seconds", "score", "rationale", "speaker_focus",
+            "timeline",
+            "caption_position", "caption_motion", "caption_font", "caption_accent",
+            "caption_size_percent", "caption_words_per_phrase", "watermark_position",
+            "watermark_size_percent", "concept_signature",
+        )},
+    ))
+    if style and style not in {"cutaways", "stock"}:
+        for field, value in CREATIVE_STYLES[style].items():
+            setattr(edition.clips[0], field, value)
+        edition.clips[0].caption_position = "auto"
+    broll.save_selection(edition.id, footage)
+    if style == "stock" or (style != "cutaways" and stock.enabled(project_id)):
+        stock.enable(edition.id)
+    session.add(edition)
+    if style:
+        from app.render_progress import enqueue_factory
+        await session.flush()
+        await enqueue_factory(session, edition.id)
+    await session.commit()
+    return project_out(await load_project(session, edition_id))

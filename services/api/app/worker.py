@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from redis.asyncio import Redis
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, or_, select, text, update
 
 from app.config import settings
 from app.db import SessionLocal
@@ -18,11 +18,25 @@ from app.pipeline import (
     process_score,
 )
 from app.queue import QUEUE_NAME
+from app.render_progress import (
+    RenderObsolete,
+    RenderYield,
+    enqueue_factory,
+    enqueue_neighbors,
+    render_owner,
+    reset_yielded_clip,
+)
 
 
 async def claim_job() -> tuple[str, str] | None:
     async with SessionLocal() as session:
         now = datetime.now(UTC)
+        await session.execute(text("SELECT pg_advisory_xact_lock(17203419)"))
+        active = await session.scalar(select(Job.id).where(
+            Job.status == "running", Job.lease_expires_at > now,
+        ).limit(1))
+        if active:
+            return None
         job = await session.scalar(
             select(Job)
             .where(
@@ -34,7 +48,7 @@ async def claim_job() -> tuple[str, str] | None:
                     ),
                 )
             )
-            .order_by(Job.created_at)
+            .order_by(Job.priority.desc(), Job.created_at)
             .with_for_update(skip_locked=True)
             .limit(1)
         )
@@ -43,6 +57,7 @@ async def claim_job() -> tuple[str, str] | None:
         token = str(uuid4())
         job.status = "running"
         job.attempt += 1
+        job.progress = None
         job.lock_token = token
         job.lease_expires_at = now + timedelta(
             seconds=settings.worker_job_lease_seconds
@@ -82,11 +97,11 @@ async def run_job(job_id: str, lock_token: str) -> None:
                 await heartbeat_task
             return
         project = await session.get(Project, job.project_id)
-        if project and project.status == "failed":
+        if project and project.status == "failed" and job.priority >= 0:
             project.status = "queued" if job.kind in {"ingest", "score"} else "ready"
             project.error = None
             await session.commit()
-        elif project and job.attempt > 1:
+        elif project and job.attempt > 1 and job.priority >= 0:
             active_states = {
                 "ingest": {"ingesting", "transcribing", "scoring"},
                 "score": {"scoring"},
@@ -97,6 +112,7 @@ async def run_job(job_id: str, lock_token: str) -> None:
                 project.status = "queued" if job.kind in {"ingest", "score"} else "ready"
                 project.error = None
                 await session.commit()
+        owner_token = render_owner.set((job.id, lock_token, job.priority < 0))
         try:
             if job.kind == "ingest":
                 await process_ingest(session, job.project_id)
@@ -111,11 +127,29 @@ async def run_job(job_id: str, lock_token: str) -> None:
             else:
                 raise ValueError(f"Unsupported job kind: {job.kind}")
             job = await session.get(Job, job_id)
+            if job:
+                await session.refresh(job)
             if job and job.lock_token == lock_token:
+                if job.kind == "ingest" and job.idempotency_key.endswith(":factory"):
+                    await enqueue_factory(session, job.project_id)
                 job.status = "done"
                 job.last_error = None
                 job.lock_token = None
                 job.lease_expires_at = None
+                await session.commit()
+                if job.kind == "render" and job.priority >= 0 and job.clip_id:
+                    await enqueue_neighbors(session, job.project_id, job.clip_id)
+        except (RenderYield, RenderObsolete) as interruption:
+            await session.rollback()
+            job = await session.get(Job, job_id)
+            if job and job.lock_token == lock_token:
+                await reset_yielded_clip(session, job.clip_id)
+                job.status = "done" if isinstance(interruption, RenderObsolete) else "pending"
+                job.attempt = max(0, job.attempt - 1)
+                job.run_after = datetime.now(UTC) + timedelta(seconds=2)
+                job.lock_token = None
+                job.lease_expires_at = None
+                job.progress = None
                 await session.commit()
         except Exception as exc:
             await session.rollback()
@@ -132,12 +166,15 @@ async def run_job(job_id: str, lock_token: str) -> None:
                 job.status = "failed"
             job.lock_token = None
             job.lease_expires_at = None
-            if project and job.kind != "inspect":
+            if job.priority < 0:
+                await reset_yielded_clip(session, job.clip_id)
+            if project and job.kind != "inspect" and job.priority >= 0:
                 project.status = "failed"
                 project.error = job.last_error
                 project.retryable = retryable
             await session.commit()
         finally:
+            render_owner.reset(owner_token)
             heartbeat_task.cancel()
             with suppress(asyncio.CancelledError):
                 await heartbeat_task

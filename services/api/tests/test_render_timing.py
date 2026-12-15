@@ -73,3 +73,36 @@ async def test_scene_changes_preserve_clock_without_letterboxing(
     capture.release()
     duration = await media.probe_duration(output)
     assert duration == pytest.approx(4, abs=0.1)
+
+
+def test_gpu_timeout_does_not_disable_subsequent_renders(monkeypatch):
+    import subprocess
+    from unittest.mock import Mock
+
+    from app import media
+
+    probe = Mock(side_effect=[subprocess.TimeoutExpired("ffmpeg", 8),
+                              subprocess.CompletedProcess([], 0)])
+    monkeypatch.setattr(media.subprocess, "run", probe)
+    media._probe_nvenc.cache_clear()
+    try:
+        assert not media._nvenc_available()
+        assert media._nvenc_available()
+        assert media._nvenc_available()
+        assert probe.call_count == 2
+    finally:
+        media._probe_nvenc.cache_clear()
+
+
+def test_pacing_protects_question_beats_and_low_volume_words():
+    from app.domain import TimedText, TimedWord
+    from app.media import _keep_ranges_from_silence
+
+    cues = [TimedText(20, 21, "Why?"), TimedText(23, 26, "Very quietly",
+            (TimedWord(24.3, 24.7, "quietly"),))]
+    assert _keep_ranges_from_silence(
+        8, [(1, 3), (4, 5)], transcript=cues, clip_start=20
+    ) == [(0, 1.48), (2.52, 8)]
+    assert _keep_ranges_from_silence(
+        8, [(1, 1.9)], transcript=cues, clip_start=20
+    ) == [(0, 8)]

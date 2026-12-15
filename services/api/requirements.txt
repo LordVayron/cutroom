@@ -1,3 +1,4 @@
+httpx==0.28.1
 fastapi==0.116.1
 uvicorn[standard]==0.35.0
 sqlalchemy[asyncio]==2.0.43
@@ -13,3 +14,4 @@ opencv-python-headless==4.14.0.94
 pytest==8.4.2
 pytest-asyncio==1.1.0
 ruff==0.12.12
+sherpa-onnx==1.12.40; platform_system == "Linux" and platform_machine == "x86_64"

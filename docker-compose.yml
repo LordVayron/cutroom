@@ -5,6 +5,8 @@ x-api-environment: &api-environment
   WORKER_MAX_RETRIES: ${WORKER_MAX_RETRIES:-3}
   WORKER_JOB_LEASE_SECONDS: ${WORKER_JOB_LEASE_SECONDS:-30}
   WORKER_HEARTBEAT_SECONDS: ${WORKER_HEARTBEAT_SECONDS:-10}
+  BACKGROUND_RENDER_COUNT: ${BACKGROUND_RENDER_COUNT:-2}
+  BACKGROUND_MIN_FREE_GB: ${BACKGROUND_MIN_FREE_GB:-10}
   INGEST_MAX_HEIGHT: ${INGEST_MAX_HEIGHT:-720}
   MIN_SOURCE_DURATION_SECONDS: ${MIN_SOURCE_DURATION_SECONDS:-30}
   OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -39,7 +41,9 @@ services:
 
   api:
     build: ./services/api
-    environment: *api-environment
+    environment:
+      <<: *api-environment
+      BUFFER_API_KEY: ${BUFFER_API_KEY:-}
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -81,6 +85,11 @@ services:
     volumes:
       - ./apps/web:/app
       - web_node_modules:/app/node_modules
+      - type: volume
+        source: web_next_cache
+        target: /app/.next
+        volume:
+          nocopy: true
     depends_on:
       api:
         condition: service_healthy
@@ -90,3 +99,4 @@ volumes:
   postgres_data:
   redis_data:
   web_node_modules:
+  web_next_cache:

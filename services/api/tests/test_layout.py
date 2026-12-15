@@ -46,7 +46,7 @@ def test_uncertain_or_disappearing_tiles_fall_back_to_full_frame():
     grid = classify_layout(frame, faces)
     uncertain = dict(kind="scene_or_graphics", composition="source", people=0,
                      confidence=0.4, tiles=[])
-    assert _summarize_scene([grid, uncertain, uncertain], 0, 3)["composition"] == "source"
+    assert _summarize_scene([grid, uncertain, uncertain], 0, 3)["composition"] == "group"
 
 
 def test_moving_between_closeups_registers_a_camera_cut():
@@ -75,3 +75,67 @@ async def test_failed_duo_verification_falls_back_to_filled_crop(tmp_path, monke
     assert "force_original_aspect_ratio=decrease" not in filters
     assert "[camera" not in filters
     assert "crop=1080:1920" in filters
+
+
+def test_borderless_grid_requires_two_seams_and_four_separate_people():
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    heads = [(x, y, 60, 60) for y in (50, 225) for x in (105, 450)]
+    assert not camera_tiles(frame, heads)
+    frame[:, 320:] = 90
+    assert not camera_tiles(frame, heads)
+    frame[180:] += 110
+    assert camera_tiles(frame, heads) == [
+        [0, 0, 320, 180], [320, 0, 320, 180],
+        [0, 180, 320, 180], [320, 180, 320, 180],
+    ]
+
+
+def shared(*heads):
+    return dict(kind="shared_camera", heads=heads, tiles=[], people=len(heads),
+                composition="source", confidence=0.75)
+
+
+def test_panels_require_stable_simultaneous_faces():
+    a, b, c = (40, 80, 60, 60), (480, 70, 60, 60), (240, 80, 50, 50)
+    steady = [shared(a, b), shared(b, a)] * 3
+    assert _summarize_scene(steady, 0, 3)["composition"] == "pair"
+    assert _summarize_scene([shared(a, c, b)] * 6, 0, 3)["composition"] == "group"
+    assert _summarize_scene([*steady, shared(c, b)], 0, 4)["composition"] == "group"
+    assert _summarize_scene([shared(a), shared(b)] * 3, 0, 3)["composition"] == "source"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["tiktok", "linkedin"])
+async def test_pair_group_and_solo_switch_on_the_original_clock(tmp_path, platform):
+    import subprocess
+
+    from app import media
+
+    pair = shared((60, 70, 60, 60), (510, 70, 60, 60))
+    scenes = [_summarize_scene([pair] * 4, 0, 1),
+              _summarize_scene([pair], 1, 2),
+              {"start": 2, "end": 3, "composition": "single"}]
+    report = dict(width=640, height=360, scenes=scenes)
+    graph = await media._layout_framing(
+        tmp_path / "unused.mp4", 0, 3, media.PLATFORM_PROFILES[platform], report,
+        "auto", "(iw-ow)/2",
+    )
+    frames = subprocess.check_output([
+        "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+        "color=black:s=640x360:r=5:d=3,drawbox=x=60:y=70:w=60:h=60:c=red:t=fill,"
+        "drawbox=x=510:y=70:w=60:h=60:c=blue:t=fill",
+        "-filter_complex", graph + "[framed]scale=108:192[out]",
+        "-map", "[out]", "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+    ])
+    pixels = np.frombuffer(frames, dtype=np.uint8).reshape((-1, 192, 108, 3))
+    assert len(pixels) == 15
+    assert pixels[0, :96, :, 0].max() > 200
+    assert pixels[4, 96:, :, 2].max() > 200
+    assert pixels[5, :, :54, 0].max() > 200
+    assert pixels[9, :, 54:, 2].max() > 200
+    assert pixels[10:].max() < 20
+    single = await media._layout_framing(
+        tmp_path / "unused.mp4", 0, 3, media.PLATFORM_PROFILES[platform], report,
+        "single", "(iw-ow)/2",
+    )
+    assert "vstack" not in single and "gblur" not in single

@@ -16,7 +16,28 @@ export interface TranscriptSegment {
   text: string;
 }
 
+export interface TimelineSpan {
+  start: number;
+  end: number;
+  skip: boolean;
+  mute: boolean;
+  offset_ms: number;
+  gain: number;
+  frame: "inherit" | "source" | "left" | "center" | "right";
+  captions: "inherit" | "off" | "upper" | "middle" | "lower";
+}
+
 export interface Clip {
+  stock?: { enabled: boolean; sources: { title: string; url: string; at: number }[] } | null;
+  timeline?: TimelineSpan[];
+  render_progress?: {
+    stage: string;
+    state: string;
+    background: boolean;
+    encoding_percent?: number | null;
+    started_at?: number;
+    updated_at?: number;
+  } | null;
   id: string;
   rank: number;
   title: string;
@@ -28,13 +49,15 @@ export interface Clip {
   rationale: string;
   status: "candidate" | "rendering" | "rendered" | "approved" | "rejected";
   render_url: string | null;
+  render_version: number;
+  framing_update_available: boolean;
   generation: number;
   series_id: string | null;
   series_index: number | null;
   series_count: number | null;
   caption_overrides: Record<string, string>;
   speaker_focus: "auto" | "left" | "center" | "right" | "duo" | "single" | "source";
-  caption_position: "upper" | "middle" | "lower";
+  caption_position: "auto" | "upper" | "middle" | "lower";
   caption_motion: "clean" | "pulse" | "kinetic";
   caption_font: "sans" | "mono" | "serif";
   caption_accent: string;
@@ -68,6 +91,13 @@ export interface Clip {
     url: string;
     selected: boolean;
   }>;
+  editorial?: {
+    potential?: Record<string, number>;
+    notes: string[];
+    signals: string[];
+    openings: { at: number; quote: string }[];
+    visuals: { at: number; quote: string; label: string }[];
+  };
   feedback: {
     decision: "approved" | "rejected" | null;
     reason: string | null;
@@ -126,6 +156,8 @@ export interface Project extends ProjectSummary {
 }
 
 export interface DirectorEdit {
+  timeline?: TimelineSpan[];
+  expected_revision?: number;
   start_seconds: number;
   end_seconds: number;
   caption_overrides: Record<string, string>;
@@ -142,6 +174,8 @@ export interface DirectorEdit {
 }
 
 export interface LayoutReport {
+  voice_analysis?: boolean;
+  turns?: Array<{ speaker: number; start: number; end: number }>;
   width: number;
   height: number;
   scenes: Array<{
@@ -150,7 +184,7 @@ export interface LayoutReport {
     kind: string;
     confidence: number;
     people: number;
-    composition: "duo" | "single" | "source";
+    composition: "duo" | "single" | "source" | "pair" | "group";
     tiles: number[][];
   }>;
   note: string;
@@ -167,7 +201,21 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+export type Footage = { source_url?: string; title?: string; id: string; tags: string; license_note: string; duration: number };
+
 export const api = {
+  waveform: (projectId: string, clipId: string, start: number, end: number) =>
+    request<number[]>("/api/projects/" + projectId + "/clips/" + clipId + "/waveform?start=" + start + "&end=" + end),
+  footage: () => request<Footage[]>("/api/broll"),
+  addFootage: (body: FormData) => request<Footage>("/api/broll", { method: "POST", body }),
+  cutaways: (project: Project, clip: Clip, ids: string[]) => {
+    const body = new FormData();
+    ids.forEach((id) => body.append("cutaway_ids", id));
+    return request<Project>(
+      "/api/projects/" + project.id + "/clips/" + clip.id + "/editions/" + project.platform + "?style=cutaways",
+      { method: "POST", body },
+    );
+  },
   manageLibrary: (kind: "projects" | "folders", id: string, action: "archive" | "restore" | "delete") =>
     request<{ status: string }>(`/api/library/${kind}/${id}/${action}`, { method: "POST" }),
   layout: (projectId: string, clipId: string, start: number, end: number) =>
@@ -188,6 +236,10 @@ export const api = {
       `/api/projects/${projectId}/clips/${clipId}/render`,
       { method: "POST" },
     ),
+  style: (projectId: string, clipId: string, platform: Project["platform"], style: string) =>
+    request<Project>(`/api/projects/${projectId}/clips/${clipId}/editions/${platform}?style=${style}`, { method: "POST" }),
+  edition: (projectId: string, clipId: string, platform: Project["platform"]) =>
+    request<Project>(`/api/projects/${projectId}/clips/${clipId}/editions/${platform}`, { method: "POST" }),
   renderAll: (projectId: string) =>
     request<{ job_id: string; status: string; clip_count: number }>(
       `/api/projects/${projectId}/render-all`,

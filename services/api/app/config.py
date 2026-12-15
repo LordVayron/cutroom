@@ -11,6 +11,8 @@ class Settings(BaseSettings):
     worker_max_retries: int = 3
     worker_job_lease_seconds: int = 30
     worker_heartbeat_seconds: int = 10
+    background_render_count: int = 2
+    background_min_free_gb: float = 10
     ingest_max_height: int = 720
     min_source_duration_seconds: float = 30
     openai_scoring_model: str = "gpt-5.6-sol"

@@ -75,7 +75,49 @@ class FeedbackOut(BaseModel):
     recorded_at: datetime | None
 
 
+class OpeningOut(BaseModel):
+    at: float
+    quote: str
+
+
+class VisualOut(OpeningOut):
+    label: str
+
+
+class EditorialOut(BaseModel):
+    potential: dict[str, int]
+    notes: list[str]
+    signals: list[str]
+    openings: list[OpeningOut]
+    visuals: list[VisualOut]
+
+
+class TimelineSpan(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+    skip: bool = False
+    frame: Literal["inherit", "source", "left", "center", "right"] = "inherit"
+    captions: Literal["inherit", "off", "upper", "middle", "lower"] = "inherit"
+    offset_ms: int = Field(default=0, ge=-1000, le=1000)
+    gain: float = Field(default=0, ge=-30, le=12)
+    mute: bool = False
+
+
+class StockSource(BaseModel):
+    at: float
+    title: str
+    url: str
+
+
+class StockReport(BaseModel):
+    enabled: bool
+    sources: list[StockSource]
+
+
 class ClipOut(BaseModel):
+    stock: StockReport | None = None
+    timeline: list[TimelineSpan] = Field(default_factory=list)
     model_config = ConfigDict(from_attributes=True)
 
     id: str
@@ -89,6 +131,9 @@ class ClipOut(BaseModel):
     rationale: str
     status: str
     render_url: str | None = None
+    render_version: int = 0
+    framing_update_available: bool = False
+    render_progress: dict | None = None
     generation: int
     series_id: str | None
     series_index: int | None
@@ -108,6 +153,7 @@ class ClipOut(BaseModel):
     quality: QualityReportOut
     hook_repair: HookRepairOut
     covers: list[CoverOptionOut]
+    editorial: EditorialOut | None = None
     feedback: FeedbackOut
     publication: PublicationOut | None = None
 
@@ -163,10 +209,12 @@ class FeedbackRequest(BaseModel):
 
 
 class DirectorEditRequest(BaseModel):
+    timeline: list[TimelineSpan] | None = Field(default=None, max_length=40)
+    expected_revision: int | None = Field(default=None, ge=0)
     start_seconds: float = Field(ge=0)
     end_seconds: float = Field(gt=0)
     speaker_focus: Literal["auto", "left", "center", "right", "duo", "single", "source"] = "auto"
-    caption_position: Literal["upper", "middle", "lower"] = "lower"
+    caption_position: Literal["auto", "upper", "middle", "lower"] = "auto"
     caption_motion: Literal["clean", "pulse", "kinetic"] = "pulse"
     caption_font: Literal["sans", "mono", "serif"] = "sans"
     caption_accent: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")

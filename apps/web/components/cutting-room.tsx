@@ -11,9 +11,15 @@ import {
   type Project,
   type ProjectStatus,
   type ProjectSummary,
+  type TimelineSpan,
 } from "@/lib/api";
 import { activeStep, formatTime, isProcessing, pipelineSteps } from "@/lib/format";
+import { FootageLibrary } from "./footage";
+import { fitTimeline, ms, nextVisible } from "@/lib/timeline";
+import { Timeline } from "./timeline";
+import { Audience, Social } from "./audience";
 import { ArrowIcon, DownloadIcon, PlusIcon } from "./icons";
+import { RenderProgress } from "./render-progress";
 
 function Waveform({ seed = 1 }: { seed?: number }) {
   return (
@@ -46,7 +52,12 @@ function SourceForm({
 }) {
   const initialFolder = folders.find((folder) => folder.id === initialFolderId);
   const [mode, setMode] = useState<"url" | "file">("url");
+  const [links, setLinks] = useState("");
+  const episodeCount = mode === "url"
+    ? new Set(links.split(/\r?\n/).map((link) => link.trim()).filter(Boolean)).size : 1;
   const [clipCount, setClipCount] = useState(10);
+  const [footageBusy, setFootageBusy] = useState(false);
+  const [autoRender, setAutoRender] = useState(true);
   const [captionMotion, setCaptionMotion] = useState<"clean" | "pulse" | "kinetic">(initialFolder?.caption_motion ?? "pulse");
   const [captionFont, setCaptionFont] = useState<"sans" | "mono" | "serif">(initialFolder?.caption_font ?? "sans");
   const [captionAccent, setCaptionAccent] = useState(initialFolder?.caption_accent ?? "#D8E25B");
@@ -68,6 +79,7 @@ function SourceForm({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (footageBusy) return;
     setBusy(true);
     setError("");
     const form = new FormData(event.currentTarget);
@@ -97,8 +109,11 @@ function SourceForm({
       </div>
       {mode === "url" ? (
         <label>
-          <span>Paste a podcast video link</span>
-          <input name="source_url" type="url" placeholder="https://youtube.com/watch?v=…" required />
+          <span>Podcast links · one per line</span>
+          <textarea name="source_url" value={links} onChange={(event) => setLinks(event.target.value)}
+            rows={Math.max(2, Math.min(6, episodeCount + 1))}
+            placeholder="https://youtube.com/watch?v=…" required />
+          <small>{episodeCount > 1 ? `${episodeCount} episodes · up to ${episodeCount * clipCount} clips · titles from source` : "Up to 10 videos. Duplicate links count once."}</small>
         </label>
       ) : (
         <label className="file-field">
@@ -142,11 +157,18 @@ function SourceForm({
         </div>
         <small>Up to this many distinct moments, including series parts.</small>
       </label>
+      <label className="factory-option">
+        <input type="checkbox" name="auto_render" value="true" checked={autoRender}
+          onChange={(event) => setAutoRender(event.target.checked)} />
+        <span>Render and inspect every highlight</span>
+        <small>{autoRender ? "Ranked MP4s will be ready for your review. Nothing is posted." : "Create a shortlist first and choose what to render."}</small>
+      </label>
+      <FootageLibrary onBusy={setFootageBusy} />
       <details className="source-options">
         <summary>Episode title &amp; styling · {selectedFolder?.platform ?? platform} · {captionMotion}</summary>
       <label>
         <span>Project title (optional)</span>
-        <input name="title" placeholder="Use the episode title or filename" maxLength={200} />
+        <input name="title" disabled={episodeCount > 1} placeholder="Use the episode title or filename" maxLength={200} />
       </label>
       {!selectedFolder && (
         <label>
@@ -228,8 +250,9 @@ function SourceForm({
       </fieldset>
       </details>
       {error && <p className="form-error">{error}</p>}
-      <button className="primary-action" disabled={busy}>
-        <span>{busy ? "Sending to the cutting room…" : "Find highlights"}</span>
+      {episodeCount > 10 && <p className="form-error">Queue up to 10 episodes at a time.</p>}
+      <button className="primary-action" disabled={busy || footageBusy || !episodeCount || episodeCount > 10}>
+        <span>{busy ? "Queuing…" : episodeCount > 1 ? `Queue ${episodeCount} episodes` : autoRender ? "Create clips" : "Find highlights"}</span>
         <ArrowIcon />
       </button>
     </form>
@@ -518,7 +541,51 @@ function DirectorModal({
   const [overrides, setOverrides] = useState<Record<string, string>>(clip.caption_overrides);
   const [previewTime, setPreviewTime] = useState(clip.start_seconds);
   const [previewPlaying, setPreviewPlaying] = useState(false);
-  const [activePanel, setActivePanel] = useState<"captions" | "logo" | "clip">("captions");
+  const [history, setHistory] = useState<TimelineSpan[][]>([clip.timeline ?? []]);
+  const [step, setStep] = useState(0);
+  const rows = useMemo(() => fitTimeline(history[step], start, end), [history, step, start, end]);
+  const current = rows.find((row) => previewTime >= row.start && previewTime < row.end);
+  function seek(at: number) {
+    const t = ms(Math.min(end, Math.max(start, at)));
+    if (previewRef.current) {
+      previewRef.current.pause();
+      previewRef.current.currentTime = t;
+    }
+    setPreviewTime(t);
+  }
+  function changeTimeline(next: TimelineSpan[]) {
+    const stack = [...history.slice(0, step+1), next].slice(-100);
+    setHistory(stack);
+    setStep(stack.length - 1);
+  }
+  useEffect(() => {
+    const video = previewRef.current;
+    if (!video) return;
+    video.muted = !!current?.mute || !!current?.skip;
+    video.volume = Math.min(1, 10 ** ((current?.gain ?? 0) / 20));
+  }, [current]);
+  useEffect(() => {
+    const video = previewRef.current;
+    if (!video || !previewPlaying || !rows.length) return;
+    let id = 0;
+    function tick() {
+      if (!video || video.paused) return;
+      const now = video.currentTime;
+      const target = nextVisible(rows, now);
+      if (target === null) {
+        video.pause();
+        video.currentTime = end;
+        setPreviewTime(end);
+        return;
+      }
+      if (target > now) video.currentTime = target;
+      setPreviewTime(target);
+      id = requestAnimationFrame(tick);
+    }
+    id = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(id);
+  }, [rows, previewPlaying, end]);
+  const [activePanel, setActivePanel] = useState<"captions" | "logo" | "clip" | "timeline">("captions");
   const [layoutReport, setLayoutReport] = useState<LayoutReport | null>(null);
   const [layoutMessage, setLayoutMessage] = useState("");
   useEffect(() => {
@@ -542,22 +609,33 @@ function DirectorModal({
     () => project.transcript.filter((segment) => segment.start_seconds < end && segment.end_seconds > start),
     [project.transcript, start, end],
   );
+  const captionClock = previewTime - (current?.offset_ms ?? 0) / 1000;
   const activePreviewSegment = transcript.find(
-    (segment) => segment.start_seconds <= previewTime && segment.end_seconds >= previewTime,
-  ) ?? transcript.find((segment) => segment.start_seconds >= previewTime) ?? transcript[0];
+    (segment) => segment.start_seconds <= captionClock && segment.end_seconds >= captionClock,
+  );
   const previewText = activePreviewSegment
     ? (overrides[activePreviewSegment.id] ?? activePreviewSegment.text)
-    : "Caption preview";
+    : "";
   const allPreviewWords = previewText.split(/\s+/).filter(Boolean);
   const previewProgress = activePreviewSegment ? Math.max(0, Math.min(0.999,
-    (previewTime - activePreviewSegment.start_seconds) /
+    (captionClock - activePreviewSegment.start_seconds) /
     Math.max(0.1, activePreviewSegment.end_seconds - activePreviewSegment.start_seconds))) : 0;
   const activeWord = Math.floor(previewProgress * allPreviewWords.length);
   const phraseStart = Math.floor(activeWord / captionWords) * captionWords;
   const previewWords = allPreviewWords.slice(phraseStart, phraseStart + captionWords);
-  const objectPosition = speakerFocus === "left"
+  const previewScene = layoutReport?.scenes.find(
+    (scene) => scene.start <= previewTime - start && previewTime - start < scene.end,
+  );
+  const view = current && current.frame !== "inherit" ? current.frame : speakerFocus;
+  const sharedView = (view === "auto" || view === "duo") &&
+    ["pair", "group", "duo"].includes(previewScene?.composition ?? "");
+  const previewPosition = current && current.captions !== "inherit" ? current.captions
+    : captionPosition === "auto"
+    ? sharedView && previewScene?.composition !== "group" ? "upper" : "lower"
+    : captionPosition;
+  const objectPosition = view === "left"
     ? "left center"
-    : speakerFocus === "right"
+    : view === "right"
       ? "right center"
       : "center center";
 
@@ -597,6 +675,8 @@ function DirectorModal({
         caption_accent: captionAccent,
         caption_words_per_phrase: captionWords,
         caption_overrides: overrides,
+        timeline: rows,
+        expected_revision: clip.edit_revision,
         caption_size_percent: captionSize,
         watermark_position: logoPosition,
         watermark_size_percent: logoSize,
@@ -656,7 +736,7 @@ function DirectorModal({
           <aside className="director-monitor">
             <div className="director-monitor-heading">
               <span>Live preview</span>
-              <small>Style preview</small>
+              <small>{sharedView ? "Source view · layout applied on render" : "Style preview"}</small>
             </div>
             <div className={`director-phone platform-${project.platform}`}>
               <video
@@ -666,7 +746,7 @@ function DirectorModal({
                 preload="metadata"
                 onPlay={() => setPreviewPlaying(true)}
                 onPause={() => setPreviewPlaying(false)}
-                style={{ objectPosition, objectFit: speakerFocus === "source" ? "contain" : "cover" }}
+                style={{ objectPosition, objectFit: view === "source" || sharedView ? "contain" : "cover" }}
                 onLoadedMetadata={(event) => {
                   event.currentTarget.currentTime = start;
                   setPreviewTime(start);
@@ -677,8 +757,8 @@ function DirectorModal({
                 }}
               />
               {project.watermark_url && <span role="img" aria-label="Logo preview" className={`watermark-mark image ${logoPosition}`} style={{ width: `${logoSize}%`, backgroundImage: `url(${API_URL}${project.watermark_url})` }} />}
-              <div style={{ fontSize: `${(captionFont === "mono" ? 15.5 : captionFont === "serif" ? 17.5 : 18) * captionSize / 100}px` }} className={"director-caption " + captionPosition + " " + captionMotion + " font-" + captionFont}>
-                {previewWords.map((word, index) => (
+              <div style={{ fontSize: `${(captionFont === "mono" ? 15.5 : captionFont === "serif" ? 17.5 : 18) * captionSize / 100}px` }} className={"director-caption " + previewPosition + " " + captionMotion + " font-" + captionFont}>
+                {previewPosition !== "off" && !current?.skip && previewWords.map((word, index) => (
                   <span
                     key={word + "-" + index}
                     className={index === activeWord - phraseStart ? "active-word" : ""}
@@ -709,12 +789,19 @@ function DirectorModal({
               <button type="button" className={activePanel === "logo" ? "active" : ""} aria-pressed={activePanel === "logo"} onClick={() => setActivePanel("logo")}>
                 <span>02</span><b>Logo</b><small>Position & size</small>
               </button>
+              <button type="button" className={activePanel === "timeline" ? "active" : ""} aria-pressed={activePanel === "timeline"} onClick={() => setActivePanel("timeline")}>
+                <span>03</span><b>Timeline</b><small>Cuts &amp; audio</small>
+              </button>
               <button type="button" className={activePanel === "clip" ? "active" : ""} aria-pressed={activePanel === "clip"} onClick={() => setActivePanel("clip")}>
-                <span>03</span><b>Video</b><small>Trim & camera</small>
+                <span>04</span><b>Video</b><small>Trim & camera</small>
               </button>
             </nav>
 
-            {activePanel === "captions" ? (
+            {activePanel === "timeline" ? (
+              <Timeline project={project.id} clip={clip.id} start={start} end={end} time={previewTime}
+                rows={rows} seek={seek} change={changeTimeline} canUndo={step > 0}
+                canRedo={step+1 < history.length} undo={() => setStep(step-1)} redo={() => setStep(step+1)} />
+            ) : activePanel === "captions" ? (
               <div className="director-panel-body">
                 <div className="director-intro">
                   <p className="eyebrow">Subtitle settings</p>
@@ -771,11 +858,11 @@ function DirectorModal({
                 </section>
 
                 <section className="director-control-block compact-control-block">
-                  <div className="director-section-title"><span>Position</span><small>Every option stays in the safe zone</small></div>
+                  <div className="director-section-title"><span>Position</span><small>Auto lifts text above the lower camera</small></div>
                   <div className="position-options" role="group" aria-label="Caption position">
-                    {(["upper", "middle", "lower"] as const).map((value) => (
+                    {(["auto", "upper", "middle", "lower"] as const).map((value) => (
                       <button key={value} type="button" className={captionPosition === value ? "active" : ""} aria-pressed={captionPosition === value} onClick={() => setCaptionPosition(value)}>
-                        <i><span className={value} /></i><b>{value === "upper" ? "Top" : value === "middle" ? "Center" : "Bottom"}</b>
+                        <i><span className={value} /></i><b>{value === "auto" ? "Auto" : value === "upper" ? "Top" : value === "middle" ? "Center" : "Bottom"}</b>
                       </button>
                     ))}
                   </div>
@@ -810,6 +897,27 @@ function DirectorModal({
                   <h3>Shape the moment.</h3>
                   <p>Fine-tune the start and finish, then decide who stays in frame.</p>
                 </div>
+                {clip.editorial && clip.editorial.openings.length > 0 && (
+                  <section className="layout-report">
+                    <h4>Audition a different opening</h4>
+                    <p>Changes the in point for this preview. Save to keep it.</p>
+                    {[{ at: clip.start_seconds, quote: "Saved opening" }, ...clip.editorial.openings].map((option) => (
+                      <button type="button" className="opening-option" key={option.at}
+                        disabled={end - option.at < 3 || end - option.at > 120}
+                        aria-pressed={start === option.at}
+                        onClick={() => {
+                          setStart(option.at);
+                          setPreviewTime(option.at);
+                          if (previewRef.current) {
+                            previewRef.current.currentTime = option.at;
+                            void previewRef.current.play().catch(() => setPreviewPlaying(false));
+                          }
+                        }}>
+                        <b>{formatTime(option.at)}</b> {option.quote}
+                      </button>
+                    ))}
+                  </section>
+                )}
                 <section className="director-control-block trim-block">
                   <div className="director-section-title"><span>Start & finish</span><small>3–120 seconds</small></div>
                   <div className="trim-readouts">
@@ -823,22 +931,38 @@ function DirectorModal({
                 <section className="director-control-block">
                   <div className="director-section-title"><span>Composition</span><small>Automatic adapts to each scene</small></div>
                   <div className="layout-report" aria-live="polite">
-                    <h4>Source layout analysis</h4>
+                    <h4>Automatic framing plan</h4>
                     {layoutMessage && <p>{layoutMessage}</p>}
                     {layoutReport && <>
-                      <p>{layoutReport.scenes.length} scene{layoutReport.scenes.length === 1 ? "" : "s"} checked. Stacking requires separate camera tiles with two visible people.</p>
+                      {layoutReport.voice_analysis && (
+                        <div className="voice-turns">
+                          <h4>Speaker turns</h4>
+                          <small>Voice labels apply within this clip. Short or overlapping replies may be missed.</small>
+                          {layoutReport.turns?.length ? <ul>{layoutReport.turns.map((turn) => (
+                            <li key={turn.start}><button type="button" onClick={() => seek(start + turn.start)}>
+                              {formatTime(turn.start)}–{formatTime(turn.end)} · Speaker {turn.speaker}
+                            </button></li>
+                          ))}</ul> : <p>No clear speech detected.</p>}
+                        </div>
+                      )}
+                      <p>{layoutReport.scenes.length} scene{layoutReport.scenes.length === 1 ? "" : "s"} checked. Select a time to review the original shot.</p>
                       <ul>{layoutReport.scenes.map((scene, index) => <li key={index}>
-                        <time>{formatTime(scene.start)}–{formatTime(scene.end)}</time>
+                        <button type="button" onClick={() => {
+                          if (previewRef.current) previewRef.current.currentTime = start + scene.start;
+                          setPreviewTime(start + scene.start);
+                        }}>{formatTime(scene.start)}–{formatTime(scene.end)}</button>
                         <span>{scene.kind === "camera_grid" ? `${scene.people}-person camera grid` : scene.kind === "single_speaker" ? "Single speaker" : scene.kind === "shared_camera" ? "People sharing one camera" : scene.kind === "presentation" ? "Presentation or screen share" : "Scene / graphics / uncertain"}</span>
-                        <b>{scene.composition === "duo" ? "Verified stack" : "Filled speaker crop"}</b>
+                        <b>{scene.composition === "duo" ? "Camera grid" :
+                          scene.composition === "pair" ? "Two-person stack" :
+                          scene.composition === "group" ? "Keep full frame" : "Speaker crop"}</b>
                       </li>)}</ul>
-                      <small>Automatic fills every frame. Verified camera grids use two people; uncertain shots use a speaker crop, never empty bars. Full frame is a manual override with a blurred video backdrop.</small>
+                      <small>Automatic stacks two steady, separated faces when both fit. Moving pairs and groups keep the wider shot. Choose Single speaker to follow one person or Full frame to keep the original view.</small>
                     </>}
                   </div>
                   <div className="speaker-card-grid" role="group" aria-label="Speaker framing">
                     {(["auto", "source", "single", "duo", "left", "center", "right"] as const).map((value) => (
                       <button key={value} type="button" className={speakerFocus === value ? "active" : ""} aria-pressed={speakerFocus === value} onClick={() => setSpeakerFocus(value)}>
-                        <i className={value}><span /></i><b>{value === "duo" ? "Verified Duo" : value === "source" ? "Full frame" : value === "single" ? "Single speaker" : value === "auto" ? "Automatic" : value}</b>
+                        <i className={value}><span /></i><b>{value === "duo" ? "Duo" : value === "source" ? "Full frame" : value === "single" ? "Single speaker" : value === "auto" ? "Automatic" : value}</b>
                       </button>
                     ))}
                   </div>
@@ -904,7 +1028,7 @@ function ProjectWorkspace({
     setError("");
     try {
       await api.render(project.id, selectedClip.id);
-      onRefresh({ ...project, status: "rendering" });
+      onRefresh(await api.project(project.id));
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Render could not start");
     } finally {
@@ -1067,6 +1191,36 @@ function ProjectWorkspace({
             />
           ))}
         </div>
+        {selectedClip?.stock && (selectedClip.stock.enabled || selectedClip.stock.sources.length > 0) && (
+          <section className="layout-report stock-sources">
+            <h4>Stock footage</h4>
+            {selectedClip.stock.sources.length ? selectedClip.stock.sources.map((source) => (
+              <p key={source.at}>{formatTime(source.at)} · <a href={source.url} target="_blank" rel="noreferrer">{source.title} · CC0</a></p>
+            )) : <p>No stock footage used. Local selections take priority.</p>}
+          </section>
+        )}
+        {selectedClip?.editorial && (
+          <details className="layout-report editorial-notes">
+            <summary>Editorial notes · pacing &amp; B-roll</summary>
+            {selectedClip.editorial.potential && Object.keys(selectedClip.editorial.potential).length > 0 && (
+              <section className="clip-potential" aria-label="Share potential">
+                <strong>Share potential</strong>
+                {Object.entries(selectedClip.editorial.potential).map(([name, score]) => (
+                  <label key={name}>{name}<meter min={0} max={100} value={score} />{score}/100</label>
+                ))}
+                <small>Transcript-based points. These scores do not predict views.</small>
+              </section>
+            )}
+            <p>{selectedClip.editorial.signals.join(" · ") || "No strong hook signals detected."}</p>
+            {selectedClip.editorial.notes.map((note) => <p key={note}>{note}</p>)}
+            {selectedClip.editorial.openings.length > 0 && <p>Try another opening in Director Mode → Clip.</p>}
+            <ul>{selectedClip.editorial.visuals.map((cue) => (
+              <li key={cue.at}><time>{formatTime(cue.at)}</time>
+                <strong>{cue.label}</strong><span>{cue.quote}</span></li>
+            ))}</ul>
+            <small>Source times. These are transcript cues, not measured audience retention.</small>
+          </details>
+        )}
         <div className="transcript-panel">
           <div className="transcript-title">
             <span>Transcript / selected range</span>
@@ -1092,7 +1246,7 @@ function ProjectWorkspace({
           {selectedClip?.render_url ? (
             <video
               key={`${selectedClip.id}:${selectedClip.edit_revision}`}
-              src={`${API_URL}${selectedClip.render_url}?v=${selectedClip.edit_revision}`}
+              src={`${API_URL}${selectedClip.render_url}?v=${selectedClip.edit_revision}-${selectedClip.render_version}`}
               controls
               playsInline
               preload="metadata"
@@ -1207,6 +1361,11 @@ function ProjectWorkspace({
         )}
         {error && <p className="form-error">{error}</p>}
         <div className="review-actions">
+          {(() => {
+            const active = selectedClip?.render_progress ? selectedClip :
+              project.clips.find((clip) => clip.render_progress?.state === "running");
+            return active ? <RenderProgress clip={active} /> : null;
+          })()}
           <button
             className="director-launch"
             type="button"
@@ -1216,9 +1375,9 @@ function ProjectWorkspace({
             <span>{selectedClip?.is_edited ? "Continue directing" : "Director mode"}</span>
             <b>Trim · Frame · Captions</b>
           </button>
-          {!selectedClip?.render_url && selectedClip?.status !== "rejected" && (
+          {(!selectedClip?.render_url || selectedClip.framing_update_available) && selectedClip?.status !== "rejected" && (
             <button className="primary-action" onClick={render} disabled={!selectedClip || busy || project.status === "rendering"}>
-              <span>{project.status === "rendering" ? "Rendering…" : "Render this cut"}</span>
+              <span>{project.status === "rendering" ? "Rendering…" : selectedClip?.framing_update_available ? "Re-render with updated framing" : "Render this cut"}</span>
               <ArrowIcon />
             </button>
           )}
@@ -1285,11 +1444,51 @@ function ProjectWorkspace({
               <small>Re-analyze when you want a replacement idea.</small>
             </section>
           )}
+          {selectedClip && ["candidate", "rendered", "approved"].includes(selectedClip.status) && (
+            <FootageLibrary key={selectedClip.id} onStock={async () => {
+              onRefresh(await api.style(project.id, selectedClip.id, project.platform, "stock"));
+            }} onRender={async (ids) => {
+              onRefresh(await api.cutaways(project, selectedClip, ids));
+            }} />
+          )}
+          {selectedClip && ["candidate", "rendered", "approved"].includes(selectedClip.status) && (
+            <details className="layout-report">
+              <summary>Try another editing style</summary>
+              <p>Render a separate version. Your current cut and its approval stay intact.</p>
+              {[
+                ["interview", "Interview · quiet serif captions"],
+                ["punchy", "Punchy · two words per beat"],
+                ["wide", "Wide · full scene and mono captions"],
+              ].map(([style, title]) => (
+                <button className="edition-action" key={style} type="button" disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try { onRefresh(await api.style(project.id, selectedClip.id, project.platform, style)); }
+                    catch (problem) { setError(problem instanceof Error ? problem.message : "Style unavailable"); }
+                    finally { setBusy(false); }
+                  }}>{title}</button>
+              ))}
+            </details>
+          )}
           {selectedClip?.status === "approved" && (
             <a className="primary-action" href={`${API_URL}/api/clips/${selectedClip.id}/export`}>
               <span>Export MP4</span>
               <DownloadIcon />
             </a>
+          )}
+          {selectedClip?.status === "approved" && (
+            <details className="layout-report">
+              <summary>Create a platform edition</summary>
+              <p>Open a separate cut with the same edits and branding. Render and approve it before export.</p>
+              {(["reels", "tiktok", "shorts", "linkedin"] as const).filter((p) => p !== project.platform).map((p) => (
+                <button type="button" className="edition-action" disabled={busy} key={p} onClick={async () => {
+                  setBusy(true);
+                  try { onRefresh(await api.edition(project.id, selectedClip.id, p)); }
+                  catch (problem) { setError(problem instanceof Error ? problem.message : "Edition unavailable"); }
+                  finally { setBusy(false); }
+                }}>{p} · {p === "linkedin" ? "4:5" : "9:16"}</button>
+              ))}
+            </details>
           )}
           <p>Every keep and pass sharpens the next edit across your library.</p>
         </div>
@@ -1409,12 +1608,19 @@ export function CuttingRoom() {
 
   useEffect(() => {
     const hasInspectionRunning = project?.clips.some(
-      (clip) => clip.quality.status === "checking",
+      (clip) => clip.quality.status === "checking" || !!clip.render_progress,
     );
     if (!project || (!isProcessing(project.status) && !hasInspectionRunning)) return;
     const timer = window.setInterval(() => void selectProject(project.id), 1800);
     return () => window.clearInterval(timer);
   }, [project, selectProject]);
+
+  const waiting = projects.some((item) => item.id !== project?.id && isProcessing(item.status));
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = window.setInterval(() => void refreshList(), 6000);
+    return () => window.clearInterval(timer);
+  }, [waiting, refreshList]);
 
   function acceptProject(created: Project) {
     setProject(created);
@@ -1432,7 +1638,7 @@ export function CuttingRoom() {
 
   function acceptRefresh(updated: Project) {
     setProject(updated);
-    setSelectedClipId((current) => current ?? updated.clips[0]?.id ?? null);
+    setSelectedClipId((current) => updated.clips.find((clip) => clip.id === current)?.id ?? updated.clips[0]?.id ?? null);
     void refreshList();
   }
 
@@ -1540,6 +1746,8 @@ export function CuttingRoom() {
               onRefresh={acceptRefresh}
               onChooseSource={() => setShowNew(true)}
             />
+            <Audience />
+            <Social />
           </>
         )}
       </section>
