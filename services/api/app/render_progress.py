@@ -88,10 +88,11 @@ async def enqueue_factory(session, project_id: str) -> None:
         Clip.project_id == project_id, Clip.is_current.is_(True),
         Clip.status == "candidate",
     ).order_by(Clip.rank))
-    for clip in clips:
+    # Give every episode one preview before filling the rest of the batch.
+    for index, clip in enumerate(clips):
         await create_job(session, kind="render", project_id=project_id, clip_id=clip.id,
                          key_suffix=f"{clip.id}:v{CURRENT_RENDER_VERSION}:r{clip.edit_revision}",
-                         priority=-5)
+                         priority=-5 if index == 0 else -6)
 
 
 async def enqueue_neighbors(session, project_id: str, clip_id: str) -> None:

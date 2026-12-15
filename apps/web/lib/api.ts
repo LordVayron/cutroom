@@ -95,7 +95,7 @@ export interface Clip {
     potential?: Record<string, number>;
     notes: string[];
     signals: string[];
-    openings: { at: number; quote: string }[];
+    openings: { at: number; quote: string; style: string }[];
     visuals: { at: number; quote: string; label: string }[];
   };
   feedback: {

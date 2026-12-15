@@ -47,3 +47,16 @@ def test_visible_speakers_do_not_swap_panes_when_their_volume_changes():
 def test_quiet_opening_uses_upcoming_speakers_instead_of_first_two_tiles():
     pairs = _duo_speaker_pairs([[0, 0, 0, 0], [0, 0, 6, 5], [0, 0, 6, 5]])
     assert pairs == [(2, 3)] * 3
+
+
+def test_anticipation_requires_a_confirmed_face_voice_and_unbroken_shot():
+    from app.media import _anticipate_turns
+
+    held = [100, 100, 100, 100, 900, 900]
+    voice = ("B", 1.5, 920)
+    samples = [None, None, voice, voice, voice, voice]
+    assert _anticipate_turns(held, samples, .75, set()) == [100, 100, 900, 900, 900, 900]
+    assert _anticipate_turns(held, samples, .75, {4}) == held
+    assert _anticipate_turns(held, samples, .75, {3}) == held
+    samples[3] = ("A", 1.5, 100)
+    assert _anticipate_turns(held, samples, .75, set()) == held

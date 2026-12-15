@@ -901,7 +901,7 @@ function DirectorModal({
                   <section className="layout-report">
                     <h4>Audition a different opening</h4>
                     <p>Changes the in point for this preview. Save to keep it.</p>
-                    {[{ at: clip.start_seconds, quote: "Saved opening" }, ...clip.editorial.openings].map((option) => (
+                    {[{ at: clip.start_seconds, quote: "Saved opening", style: "" }, ...clip.editorial.openings].map((option) => (
                       <button type="button" className="opening-option" key={option.at}
                         disabled={end - option.at < 3 || end - option.at > 120}
                         aria-pressed={start === option.at}
@@ -913,7 +913,7 @@ function DirectorModal({
                             void previewRef.current.play().catch(() => setPreviewPlaying(false));
                           }
                         }}>
-                        <b>{formatTime(option.at)}</b> {option.quote}
+                        <b>{formatTime(option.at)} {option.style}</b> {option.quote}
                       </button>
                     ))}
                   </section>
@@ -1506,6 +1506,12 @@ function ProjectWorkspace({
 }
 
 export function CuttingRoom() {
+  const selectionRequest = useRef(0);
+  const selecting = useRef(false);
+  const invalidateSelection = useCallback(() => {
+    selecting.current = false;
+    selectionRequest.current++;
+  }, []);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [folders, setFolders] = useState<BrandFolder[]>([]);
   const [project, setProject] = useState<Project | null>(null);
@@ -1530,6 +1536,7 @@ export function CuttingRoom() {
       setProjects(items);
       setFolders(brands);
       if (kind === "projects" && project?.id === id && action !== "restore") {
+        invalidateSelection();
         setProject(null);
         setSelectedClipId(null);
       }
@@ -1556,8 +1563,11 @@ export function CuttingRoom() {
   }
 
   const selectProject = useCallback(async (id: string) => {
+    selecting.current = true;
+    const request = ++selectionRequest.current;
     try {
       const detail = await api.project(id);
+      if (request !== selectionRequest.current) return;
       setProject(detail);
       setProjects((items) => items.map((item) => item.id === id
         ? { ...item, title: detail.title, status: detail.status } : item));
@@ -1568,7 +1578,10 @@ export function CuttingRoom() {
       );
       setConnectionError("");
     } catch (caught) {
-      setConnectionError(caught instanceof Error ? caught.message : "API unavailable");
+      if (request === selectionRequest.current)
+        setConnectionError(caught instanceof Error ? caught.message : "API unavailable");
+    } finally {
+      if (request === selectionRequest.current) selecting.current = false;
     }
   }, []);
 
@@ -1611,8 +1624,14 @@ export function CuttingRoom() {
       (clip) => clip.quality.status === "checking" || !!clip.render_progress,
     );
     if (!project || (!isProcessing(project.status) && !hasInspectionRunning)) return;
-    const timer = window.setInterval(() => void selectProject(project.id), 1800);
-    return () => window.clearInterval(timer);
+    let stopped = false;
+    let timer: number;
+    const poll = async () => {
+      if (!document.hidden && !selecting.current) await selectProject(project.id);
+      if (!stopped) timer = window.setTimeout(poll, 1800);
+    };
+    timer = window.setTimeout(poll, 1800);
+    return () => { stopped = true; window.clearTimeout(timer); };
   }, [project, selectProject]);
 
   const waiting = projects.some((item) => item.id !== project?.id && isProcessing(item.status));
@@ -1623,6 +1642,7 @@ export function CuttingRoom() {
   }, [waiting, refreshList]);
 
   function acceptProject(created: Project) {
+    invalidateSelection();
     setProject(created);
     setSelectedClipId(null);
     setShowNew(false);
@@ -1637,6 +1657,7 @@ export function CuttingRoom() {
   }
 
   function acceptRefresh(updated: Project) {
+    invalidateSelection();
     setProject(updated);
     setSelectedClipId((current) => updated.clips.find((clip) => clip.id === current)?.id ?? updated.clips[0]?.id ?? null);
     void refreshList();

@@ -1,12 +1,21 @@
 # Current feature status
 
-Local 0.10.0 candidate. Paste a supported video URL and select Create clips.
+Local 0.11.0 candidate. Paste a supported video URL and select Create clips.
 A blank title uses video metadata or the upload filename. Open Episode title & styling
 to override the defaults. Brand PNGs are optional. Review original footage with
 Previous and Next before rendering. Source playback depends on browser codec support.
 Only rendered previews include the final crop, edits, captions and watermark.
 
 ## Available
+
+- Director Mode offers up to three different opening styles from the actual
+  transcript. Preview a line and save the new start only if it fits.
+- Factory mode prioritizes the first preview from each queued episode. It
+  favors standalone passages over promotions and repetitive excerpts. A sole
+  weak candidate remains available for review. Brand history is isolated.
+- Renderer v32 uses sustained voice and face evidence to bring a camera
+  handoff forward within the same shot. Existing renders remain available.
+
 
 - Automatic B-roll → Find CC0 footage automatically enables Wikimedia Commons
   searches for this batch. Existing clips can create a separate stock version.
@@ -122,4 +131,4 @@ not a universal multilingual semantic model. Caption timing varies by source.
 Do not promise virality, restored resolution, perfect speakers, or live publishing.
 
 Existing compatible v19 files remain playable/approvable/exportable. Edits still
-invalidate their media; new requests use v31.
+invalidate their media; new requests use v32.

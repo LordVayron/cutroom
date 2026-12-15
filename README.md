@@ -101,7 +101,7 @@ those settings, and individual clips remain editable.
 - Queue up to ten podcast links in one submission, one per line.
 - Review alternate openings, visual cues and possible attention drops.
 - Create platform editions and import completion counts for future rankings.
-- Renderer v31 stacks separated pairs and protects wider shared-camera groups.
+- Renderer v32 anticipates confirmed speaker changes, stacks separated pairs and protects wider shared-camera groups.
 - Real render stages/encoding progress and up to two low-priority background clips.
 - Plum/ivory/sage interface and PNG wordmark.
 

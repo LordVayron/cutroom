@@ -73,3 +73,36 @@ def test_engagement_breaks_ties_without_boosting_unrelated_topics():
     feedback = [FeedbackSignal("rejected", "relative engagement", "Orchids")]
     neutral, lowered = personalize(clips, cues, feedback)
     assert lowered.title == "B" and lowered.score < neutral.score == 0.7
+
+
+def test_openings_use_distinct_source_lines_and_skip_dependent_phrases():
+    cues = [TimedText(i*3, i*3+3, text) for i, text in enumerate([
+        "The topic is savings.", "As I said earlier.", "Why did it fail?",
+        "We lost 50 percent.", "Why did it fail?", "Here is the explanation.",
+    ])]
+    choices = review_notes(cues, 0, 34)["openings"]
+    assert {c["style"] for c in choices} >= {"Question", "Specific figure"}
+    assert all(c["quote"] == cues[int(c["at"]/3)].text for c in choices)
+    assert len({c["quote"] for c in choices}) == len(choices)
+    assert all(c["at"] != 3 for c in choices)
+
+
+def test_factory_prefers_standalone_ideas_and_retains_a_fallback():
+    from app.editorial import shortlist_stories
+
+    cues = [TimedText(0, 12, "Sponsored by a gardening store."),
+            TimedText(12, 25, "As I said, the problem is..."),
+            TimedText(25, 39, "These flowers bloom every spring.")]
+    clips = [Candidate(str(i), c.start_seconds, c.end_seconds, .8, "Garden")
+             for i, c in enumerate(cues)]
+    assert shortlist_stories(clips, cues) == clips[2:]
+    assert shortlist_stories(clips[:2], cues) == clips[:1]
+
+
+def test_recent_decisions_survive_large_metric_histories():
+    from app.editorial import balanced_feedback
+
+    result = balanced_feedback(["manual"]*70, ["completed"]*100, ["engaged"]*100)
+    assert len(result) == 100
+    assert result.count("manual") == 50
+    assert result.count("completed") == result.count("engaged") == 25

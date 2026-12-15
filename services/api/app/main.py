@@ -16,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload
 
 from app import broll, social, stock, timeline
 from app.config import settings
@@ -76,7 +76,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await asyncio.gather(task, return_exceptions=True)
 
 
-app = FastAPI(title="Video Clip Factory API", version="0.10.1", lifespan=lifespan)
+app = FastAPI(title="Video Clip Factory API", version="0.11.0", lifespan=lifespan)
 app.include_router(audience_router)
 app.include_router(social.router)
 app.include_router(broll.router)
@@ -280,13 +280,20 @@ def project_out(project: Project) -> ProjectOut:
     )
 
 
-async def load_project(session: AsyncSession, project_id: str) -> Project:
+async def load_project(session: AsyncSession, project_id: str, *, preview=False) -> Project:
+    transcript = selectinload(Project.transcript)
+    clips = selectinload(Project.clips)
+    if preview:
+        transcript = transcript.defer(TranscriptSegment.word_timings)
+        clips = selectinload(Project.clips.and_(Clip.is_current.is_(True))).defer(
+            Clip.tracking_crop_expression
+        )
     project = await session.scalar(
         select(Project)
         .where(Project.id == project_id)
         .options(
-            selectinload(Project.clips).selectinload(Clip.publication),
-            selectinload(Project.transcript),
+            clips.selectinload(Clip.publication), transcript,
+            *([defer(Project.analysis_cache_payload)] if preview else []),
         )
     )
     if not project:
@@ -295,10 +302,10 @@ async def load_project(session: AsyncSession, project_id: str) -> Project:
         Job.project_id == project_id, Job.kind.in_(["render", "render_all"]),
         Job.status.in_(["pending", "running"]),
     ).order_by(Job.created_at.desc())))
+    states = [(job, json.loads(job.progress or "{}")) for job in jobs]
     for clip in project.clips:
         clip.render_progress = None
-        for job in jobs:
-            progress = json.loads(job.progress or "{}")
+        for job, progress in states:
             matching_key = job.idempotency_key.endswith(
                 f"{clip.id}:v{CURRENT_RENDER_VERSION}:r{clip.edit_revision}"
             )
@@ -322,7 +329,8 @@ async def list_projects(
     session: AsyncSession = Depends(get_session),
 ) -> list[ProjectSummary]:
     result = await session.scalars(
-        select(Project).where(Project.deleted.is_(False)).order_by(Project.created_at.desc())
+        select(Project).options(defer(Project.analysis_cache_payload))
+        .where(Project.deleted.is_(False)).order_by(Project.created_at.desc())
     )
     return [
         ProjectSummary(
@@ -599,16 +607,19 @@ async def create_project(
 
 @app.get("/api/projects/{project_id}", response_model=ProjectOut)
 async def get_project(project_id: str, session: AsyncSession = Depends(get_session)) -> ProjectOut:
-    return project_out(await load_project(session, project_id))
+    return project_out(await load_project(session, project_id, preview=True))
 
 
 @app.get("/api/projects/{project_id}/source")
 async def project_source(
     project_id: str, session: AsyncSession = Depends(get_session)
 ) -> FileResponse:
-    project = await load_project(session, project_id)
-    source = Path(project.source_path or "")
-    if not project.source_path or not source.exists():
+    # Video players issue many range requests. Keep transcripts out of that path.
+    path = await session.scalar(select(Project.source_path).where(
+        Project.id == project_id, Project.deleted.is_(False)
+    ))
+    source = Path(path or "")
+    if not path or not source.is_file():
         raise HTTPException(status_code=404, detail="Source media not found")
     return FileResponse(source)
 

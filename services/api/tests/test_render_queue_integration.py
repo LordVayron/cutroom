@@ -326,11 +326,15 @@ async def test_link_to_highlights_without_title_or_watermark(sessions, monkeypat
             await session.commit()
             renders = list(await session.scalars(select(Job).where(Job.kind == "render")))
         detail = (await api.get(f"/api/projects/{project_id}")).json()
+        response = await api.get(f"/api/projects/{project_id}/source",
+                                 headers={"Range": "bytes=0-19"})
+        assert response.status_code == 206 and len(response.content) == 20
         assert detail["title"] == "Kitchen gardens"
         assert detail["status"] == "ready"
         assert detail["clips"]
         assert len(renders) == len(detail["clips"])
-        assert all(j.priority == -5 and j.status == "pending" for j in renders)
+        assert all(j.priority in {-5, -6} and j.status == "pending" for j in renders)
+        assert [j.clip_id for j in renders if j.priority == -5] == [detail["clips"][0]["id"]]
         assert {j.clip_id for j in renders} == {c["id"] for c in detail["clips"]}
         assert all(c["render_progress"] for c in detail["clips"])
 

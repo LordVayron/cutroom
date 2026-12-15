@@ -83,8 +83,11 @@ No audio leaves the computer for this step.
 Model sources include [sherpa-onnx speaker recognition](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)
 and [Silero VAD](https://github.com/snakers4/silero-vad/tree/v5.1).
 
-The development server uses a dedicated Docker volume for its Next.js cache.
-Stop web before production builds and use an isolated output directory.
+Compose builds the editor once and serves the standalone bundle on port 3000.
+Stop web before production builds. After code updates run
+`docker compose stop web` followed by `docker compose up -d --build`.
+For live frontend development, stop the Compose web service and run
+`npm ci` and `npm run dev` in apps/web. Restart the API and worker after backend edits.
 
 ## Optional Buffer metrics
 

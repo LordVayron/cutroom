@@ -20,7 +20,7 @@ from app.voices import audible, context_signature, preserve_order, speech_levels
 
 logger = logging.getLogger(__name__)
 
-CURRENT_RENDER_VERSION = 31
+CURRENT_RENDER_VERSION = 32
 MIN_PLAYABLE_RENDER_VERSION = 19
 
 CAPTION_FONTS = {
@@ -478,6 +478,27 @@ def _sample_motion_frames(
     return frames[0], frames[len(frames) // 2], frames[-1], False
 
 
+def _anticipate_turns(positions, evidence, interval, cuts):
+    """Align an established handoff to speech without following isolated reactions."""
+    result = positions.copy()
+    for i in range(2, len(positions)):
+        if positions[i] == positions[i-1] or i in cuts:
+            continue
+        # Only move a switch earlier when two visible samples support the
+        # same voice and the confirmed destination. Never bridge a shot cut.
+        for j in range(i-1, max(0, i-3), -1):
+            if j in cuts or positions[j] != positions[i-1] or not evidence[j]:
+                break
+            label, onset, target = evidence[j]
+            other = evidence[j+1]
+            if (not other or other[:2] != (label, onset)
+                    or abs(other[2]-positions[i]) > 85 or abs(target-positions[i]) > 85
+                    or j*interval < onset or result[j-1] != positions[i-1]):
+                break
+            result[j] = positions[i]
+    return result
+
+
 def _speaker_crop_segment(
     source: Path, start: float, end: float, output_width: int = 1080,
     output_height: int = 1920, sample_interval: float | None = None,
@@ -514,6 +535,7 @@ def _speaker_crop_segment(
     levels = None
     checked_audio = False
     seats = {}
+    evidence = [None] * sample_count
 
     for index in range(sample_count):
         offset = min(duration, index * interval)
@@ -528,6 +550,7 @@ def _speaker_crop_segment(
             after_gray = cv2.cvtColor(after_frame, cv2.COLOR_BGR2GRAY)
             if contains_hard_cut:
                 hard_cut_indices.add(index)
+                seats.clear()
                 previous_center = None
                 pending_center = None
                 pending_count = 0
@@ -584,14 +607,16 @@ def _speaker_crop_segment(
                 if previous_center is not None and not audible(levels, offset):
                     center = previous_center
                 else:
-                    label = next((turn["speaker"] for turn in turns or []
-                                  if turn["start"] <= shot_offset+offset < turn["end"]), None)
-                    if contains_hard_cut:
-                        seats.clear()
+                    turn = next((t for t in turns or []
+                                 if t["start"] <= shot_offset+offset < t["end"]), None)
+                    label = turn["speaker"] if turn else None
                     center = _select_active_speaker(observations, previous_center)
                     if (label and not body_fallback and len(observations) >= 2
                             and audible(levels, offset)):
                         center = diarization.remember_seat(seats, label, observations, center)
+                        if center is not None and turn["end"] - turn["start"] >= 1.2:
+                            target = min(max_x, max(0, center*scaled_width-output_width/2))
+                            evidence[index] = (label, turn["start"] - shot_offset, target)
                 if center is not None:
                     previous_center, pending_center, pending_count = (
                         _advance_tracking_center(
@@ -621,6 +646,8 @@ def _speaker_crop_segment(
     stabilized = _stabilize_crop_positions(
         positions, max_x, interval, hard_cut_indices
     )
+    if turns:
+        stabilized = _anticipate_turns(stabilized, evidence, interval, hard_cut_indices)
     return (
         _interpolated_crop_expression(stabilized, interval, hard_cut_indices),
         detected,
@@ -1349,7 +1376,10 @@ async def _layout_framing(
             "setsar=1[canvas0]"
         )
     for index, (scene, composition, duo) in enumerate(changes, start=1):
-        trim = f"trim=start={scene['start']:.6f}:end={scene['end']:.6f}"
+        # Framesync waits for the next overlay timestamp even before enable.
+        # Sparse pre-roll keeps this wait bounded on late scene changes.
+        trim = (f"trim=end={scene['end']:.6f},"
+                f"select='gte(t,{scene['start']:.6f})+not(mod(n,12))'")
         if composition == "manual":
             x = {"left": "0", "center": "(iw-ow)/2", "right": "iw-ow"}[duo["frame"]]
             filters.append(
