@@ -157,3 +157,19 @@ def test_render_has_the_head_from_the_first_frame_of_each_shot(tmp_path, monkeyp
         assert np.count_nonzero(frame[:, :, 0] > 230) > 1000, index
     assert frames[cut_frame - 1][0, 0, 0] < 60
     assert frames[cut_frame][0, 0, 0] > 80
+
+
+def test_layout_samples_remain_on_clock_across_a_refinement_seek(tmp_path):
+    from app.layout import read_sample
+
+    source = tmp_path / "clock.avi"
+    write_source(source)
+    capture = cv2.VideoCapture(str(source))
+    try:
+        for index, timestamp in enumerate((0.5, 1, 1.5, 1.25, 2, 2.5)):
+            ok, frame = read_sample(capture, timestamp, seek=index == 0 or index == 3)
+            assert ok
+            assert abs(capture.get(cv2.CAP_PROP_POS_MSEC) - timestamp * 1000) <= 100
+            assert bool(frame[100, 540, 0] > 200) == (timestamp >= 1.4)
+    finally:
+        capture.release()

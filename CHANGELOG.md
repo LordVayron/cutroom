@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.10.0 — 2026-12-14
+
+- Queue up to ten podcast links and render ranked highlights automatically.
+  Show encoding progress and allow foreground work to preempt background jobs.
+- Rank complete stories using episode context, later corrections and audience
+  feedback. Surface alternate openings, potential scores and retention warnings.
+- Follow recurring voices across camera changes with optional local models.
+  Stack separated speakers, preserve group shots and adjust captions to the layout.
+- Edit framing, sound, captions and cuts on a zoomable timeline with undo and redo.
+  Create independent creative variants and platform editions.
+- Preserve quiet words during silence removal. Support hardware encoding with
+  a software fallback and inspect blank frames, face clearance and visible speech.
+- Add rights-confirmed local B-roll and optional CC0 footage discovery from
+  Wikimedia Commons. Record the source and insertion time for each stock shot.
+- Import completion counts or link approved cuts to published Buffer posts
+  for daily engagement updates. Keep publishing under manual control.
+- Use renderer v31 and inspector v2. Preserve compatible existing exports.
+  Apply migrations through 0021 and keep the development cache inside Docker.
+
 ## 0.2.0 — Unreleased
 
 - Start from a video link, inherit the episode title and review source footage before rendering.

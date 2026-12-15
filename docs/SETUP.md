@@ -43,13 +43,60 @@ start Docker Desktop. Personal Start Menu shortcuts are not distributed.
 - No transcript: use permitted captioned sources or configure transcription.
 - Model inaccessible: choose an accessible model; refresh API/worker environments.
 - Old rendered file: rerender after renderer-version changes.
-- Cut-aware tracking uses renderer v22 and tracking cache v3. Rerender to apply
-  the new crop maps. The first pass decodes the clip range before tracking each
-  shot; preparation time depends on source and hardware.
+- Cut-aware tracking uses renderer v30, layout cache v8 and tracking cache v5. Existing files are
+  preserved; explicitly rerender a clip to see the new cut alignment. The first
+  tracking pass decodes its source range before computing shot-local targets.
 - Slow processing: CPU tracking/layout, decoding, and encoding take time.
+- Render progress shows real stages and encoding percent; final checks follow
+  encoding, so 100% encoding does not yet mean the clip is ready.
+- Background preparation uses one idle worker slot, not simultaneous encoders.
+  Set BACKGROUND_RENDER_COUNT=0 locally to disable it (default 2, capped at 2).
+  BACKGROUND_MIN_FREE_GB defaults to 10 for speculative queueing. Recreate API/worker
+  containers after environment changes; no volumes need to be removed.
 - Build/dev conflict: stop web before production builds, then restart web.
 - Database failure: inspect migration logs privately, never remove volumes as a fix.
 
 Before updates, privately back up .env, storage, and database volumes.
 Review changes, then git pull --ff-only and docker compose up -d --build.
 Use docker compose stop to stop. Never use docker compose down -v for shutdown.
+
+## Podcast processing
+
+Back up PostgreSQL before upgrading. Migration 0019 adds audience results.
+No new provider key is required for local scoring or CSV import. Each link
+runs its own pipeline and may incur provider charges under the configured settings.
+
+The worker probes H.264 NVENC with a test frame and caches completed checks.\nA timed-out probe retries on the next render. Hardware
+encoding requires a compatible GPU and encoder visible inside the worker.
+If unavailable or encoding fails, the worker uses libx264. Restart the worker
+after changing device access. Layout analysis and audio processing use CPU.
+
+## Optional speaker analysis
+
+For Linux x86-64 Docker images, run `python scripts/prepare_speakers.py`
+from the checkout, then rebuild the API and worker with the updated requirements.
+The helper downloads checksum-pinned WeSpeaker and Silero VAD weights to
+`storage/voice-models/`. Review the applicable model terms before distribution.
+The weights are excluded from Git. Without them visual tracking remains available.
+No audio leaves the computer for this step.
+
+Model sources include [sherpa-onnx speaker recognition](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)
+and [Silero VAD](https://github.com/snakers4/silero-vad/tree/v5.1).
+
+The development server uses a dedicated Docker volume for its Next.js cache.
+Stop web before production builds and use an isolated output directory.
+
+## Optional Buffer metrics
+
+Apply migration 0021 after backing up the database. For personal workflows,
+set BUFFER_API_KEY in your local .env using a personal Buffer API key.
+Recreate the API with `docker compose up -d --no-deps api`. Keep the key
+out of the browser, source control and support messages.
+
+Open Buffer performance, select an approved cut, and enter the 24-character
+Buffer post ID of its published counterpart on the same platform. Confirm
+the match yourself. The app sends only the ID in a read-only query with
+authorization. Disconnect removes the local association and its counts.
+After three eligible results with at least 100 views each (or separately
+100 impressions each), engagement can inform future rankings. Missing counts
+are excluded. [Buffer metrics documentation](https://developers.buffer.com/examples/get-post-metrics.html).

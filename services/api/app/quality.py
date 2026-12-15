@@ -6,9 +6,10 @@ import cv2
 import numpy as np
 
 from app.domain import TimedText
-from app.media import PLATFORM_PROFILES, probe_duration
+from app.media import PLATFORM_PROFILES, _mouth_motion, probe_duration
+from app.voices import audible, speech_levels
 
-QUALITY_INSPECTOR_VERSION = 1
+QUALITY_INSPECTOR_VERSION = 2
 
 
 def _check(key: str, label: str, status: str, summary: str) -> dict[str, str]:
@@ -217,7 +218,45 @@ def incomplete_cut_check(
     )
 
 
-def _visual_checks(path: Path) -> tuple[dict[str, str], dict[str, str]]:
+def _frame_risks(gray, faces):
+    height, width = gray.shape
+    # Ignore sparse subtitles and corner marks when checking for blank frames.
+    low, high = np.percentile(gray[::4, ::4], [4, 96])
+    blank = high - low < 6 and (high < 18 or low > 237)
+    edge = any(w >= width * 0.12 and min(x, width-x-w, y, height-y-h) < w * 0.08
+               for x, y, w, h in faces)
+    return blank, edge
+
+
+def _composition_checks(total, blanks, edges, spoken, still):
+    def times(samples):
+        return ", ".join(f"{t:.1f}s" for t in samples[:3])
+
+    if total < 2:
+        raise RuntimeError("Too few decoded frames to inspect")
+    empty = _check(
+        "empty_frames", "Picture continuity",
+        "fail" if len(blanks) >= total * 0.5 else "warn" if blanks else "pass",
+        f"Blank picture near {times(blanks)}. Review the cut." if blanks
+        else "No blank frames in the sample.",
+    )
+    crop = _check(
+        "face_edges", "Face clearance", "warn" if edges else "pass",
+        f"Face near the frame edge at {times(edges)}. Try Full frame." if edges
+        else "No detected faces touching the outside edges.",
+    )
+    mismatch = spoken >= 5 and len(still) >= spoken * 0.8
+    sync = _check(
+        "speaker_match", "Visible speech",
+        "warn" if mismatch or spoken < 3 else "pass",
+        f"Little mouth movement during speech near {times(still)}. Check the speaker."
+        if mismatch else "Too few audible face samples to confirm the speaker." if spoken < 3
+        else f"Mouth movement in {spoken-len(still)} of {spoken} audible face samples.",
+    )
+    return empty, crop, sync
+
+
+def _visual_checks(path: Path):
     capture = cv2.VideoCapture(str(path))
     frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
     if not capture.isOpened() or frame_count < 2:
@@ -226,7 +265,11 @@ def _visual_checks(path: Path) -> tuple[dict[str, str], dict[str, str]]:
     face = cv2.CascadeClassifier(
         str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml")
     )
-    sample_count = min(20, max(8, frame_count // 30))
+    fps = capture.get(cv2.CAP_PROP_FPS) or 30
+    levels = speech_levels(path, 0, frame_count / fps)
+    blanks, edges, still = [], [], []
+    decoded = spoken = 0
+    sample_count = min(frame_count, 36, max(8, round(frame_count / fps * 2)))
     indices = np.linspace(0, frame_count - 1, sample_count, dtype=int)
     speaker_frames = 0
     jumps = 0
@@ -242,8 +285,25 @@ def _visual_checks(path: Path) -> tuple[dict[str, str], dict[str, str]]:
         small = cv2.resize(frame, (360, max(1, int(frame.shape[0] * scale))))
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         detected = face.detectMultiScale(gray, 1.12, 4, minSize=(26, 26))
+        decoded += 1
+        timestamp = float(index / fps)
+        blank, edge = _frame_risks(gray, detected)
+        if blank:
+            blanks.append(timestamp)
+        if edge:
+            edges.append(timestamp)
         if len(detected):
             speaker_frames += 1
+            if levels is not None and audible(levels, timestamp):
+                for _ in range(max(0, round(fps * 0.12) - 1)):
+                    capture.grab()
+                success, later = capture.read()
+                if success:
+                    after = cv2.cvtColor(cv2.resize(later, gray.shape[::-1]), cv2.COLOR_BGR2GRAY)
+                    if cv2.mean(cv2.absdiff(gray, after))[0] < 24:
+                        spoken += 1
+                        if max(_mouth_motion(gray, after, box, False) for box in detected) < 2:
+                            still.append(timestamp)
         histogram = cv2.calcHist([gray], [0], None, [32], [0, 256])
         cv2.normalize(histogram, histogram)
         if previous_gray is not None and previous_hist is not None:
@@ -259,7 +319,8 @@ def _visual_checks(path: Path) -> tuple[dict[str, str], dict[str, str]]:
         previous_hist = histogram
     capture.release()
 
-    visible_ratio = speaker_frames / max(1, sample_count)
+    extra = _composition_checks(decoded, blanks, edges, spoken, still)
+    visible_ratio = speaker_frames / decoded
     if visible_ratio < 0.15:
         speaker = _check(
             "speaker_visibility",
@@ -297,7 +358,7 @@ def _visual_checks(path: Path) -> tuple[dict[str, str], dict[str, str]]:
             "pass",
             "No repeated crop jumps were detected.",
         )
-    return speaker, framing
+    return speaker, framing, *extra
 
 
 def summarize_quality(checks: list[dict[str, str]]) -> tuple[str, int]:
@@ -314,20 +375,33 @@ async def inspect_clip(
     clip_start: float,
     clip_end: float,
     platform: str = "tiktok",
+    timeline: list[dict] | None = None,
 ) -> dict[str, object]:
     duration = max(0.1, await probe_duration(render_path))
-    subtitle_check, events = subtitle_safety_check(caption_path, transcript, platform)
+    expected = transcript
+    if timeline:
+        kept = [row for row in timeline if not row["skip"]]
+        clip_start, clip_end = kept[0]["start"], kept[-1]["end"]
+        transcript = [s for s in transcript if any(
+            s.start_seconds < r["end"] and s.end_seconds > r["start"] for r in kept
+        )]
+        expected = [s for s in transcript if any(
+            r["captions"] != "off" and s.start_seconds < r["end"] and s.end_seconds > r["start"]
+            for r in kept
+        )]
+    subtitle_check, events = subtitle_safety_check(caption_path, expected, platform)
     intervals, visual = await asyncio.gather(
         _silence_intervals(render_path, duration),
         asyncio.to_thread(_visual_checks, render_path),
     )
-    speaker_check, framing_check = visual
+    speaker_check, framing_check, *extra = visual
     checks = [
         speaker_check,
         subtitle_check,
         subtitle_sync_check(events, intervals),
         silence_check(intervals, duration),
         framing_check,
+        *extra,
         incomplete_cut_check(transcript, clip_start, clip_end),
     ]
     status, score = summarize_quality(checks)

@@ -12,7 +12,7 @@ PROJECT_TRANSITIONS: dict[str, set[str]] = {
     "ingesting": {"transcribing", "failed"},
     "transcribing": {"scoring", "failed"},
     "scoring": {"ready", "failed"},
-    "ready": {"rendering", "scoring", "failed"},
+    "ready": {"rendering", "review", "scoring", "failed"},
     "rendering": {"review", "ready", "failed"},
     "review": {"approved", "rendering", "scoring", "failed"},
     "approved": {"rendering", "scoring"},
@@ -186,6 +186,10 @@ def rank_candidates(
                      or segments[stop + 1].start_seconds - item.end_seconds >= 0.5)
             line = item.text.rstrip()
             boundary = 14 if line.endswith((".", "!", "。", "！")) else 0
+            if line.endswith(("?", "？")) and stop + 1 < len(segments):
+                boundary -= 15
+            if line.endswith((",", ":", "—", "…")):
+                boundary -= 12
             endings.append((boundary + 6 * pause - abs(span - 35), stop))
         if not endings:
             continue

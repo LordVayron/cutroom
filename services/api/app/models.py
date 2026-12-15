@@ -130,9 +130,10 @@ class Clip(Base):
     series_id: Mapped[str | None] = mapped_column(String(80))
     series_index: Mapped[int | None] = mapped_column(Integer)
     series_count: Mapped[int | None] = mapped_column(Integer)
+    timeline: Mapped[str | None] = mapped_column(Text)
     caption_overrides: Mapped[str | None] = mapped_column(Text)
     speaker_focus: Mapped[str] = mapped_column(String(16), default="auto")
-    caption_position: Mapped[str] = mapped_column(String(16), default="lower")
+    caption_position: Mapped[str] = mapped_column(String(16), default="auto")
     caption_motion: Mapped[str | None] = mapped_column(String(16))
     caption_font: Mapped[str | None] = mapped_column(String(16))
     caption_accent: Mapped[str | None] = mapped_column(String(7))
@@ -197,6 +198,8 @@ class Job(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     kind: Mapped[str] = mapped_column(String(32))
+    priority: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    progress: Mapped[str | None] = mapped_column(Text)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
     clip_id: Mapped[str | None] = mapped_column(ForeignKey("clips.id", ondelete="CASCADE"))
     idempotency_key: Mapped[str] = mapped_column(String(180), unique=True)
@@ -210,3 +213,24 @@ class Job(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=now_utc, onupdate=now_utc
     )
+
+
+class AudienceResult(Base):
+    __tablename__ = "audience_results"
+
+    clip_id: Mapped[str] = mapped_column(ForeignKey("clips.id"), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    views: Mapped[int] = mapped_column(Integer)
+    completions: Mapped[int] = mapped_column(Integer)
+
+
+class SocialPost(Base):
+    __tablename__ = "social_posts"
+
+    clip_id: Mapped[str] = mapped_column(ForeignKey("clips.id"), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    post_id: Mapped[str] = mapped_column(String(80), unique=True)
+    metrics: Mapped[str] = mapped_column(Text)
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error: Mapped[str | None] = mapped_column(String(180))

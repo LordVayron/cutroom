@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import broll, diarization, social, stock
 from app.config import settings
 from app.creative import generate_cover_options, suggest_hook_repair
 from app.domain import (
@@ -23,6 +25,7 @@ from app.domain import (
 from app.layout import analyze_layout
 from app.media import (
     CURRENT_RENDER_VERSION,
+    MIN_PLAYABLE_RENDER_VERSION,
     PLATFORM_PROFILES,
     download_source,
     extract_audio_chunks,
@@ -32,8 +35,10 @@ from app.media import (
     track_speaker_crop,
 )
 from app.models import Clip, Project, TranscriptSegment
+from app.performance import measured_feedback
 from app.providers import AIClipRanker, Json3CaptionTranscript, OpenAIAudioTranscript
 from app.quality import QUALITY_INSPECTOR_VERSION, inspect_clip
+from app.render_progress import publish_render, render_owner, report
 from app.taste import (
     ConceptMemory,
     FeedbackSignal,
@@ -50,8 +55,8 @@ class PermanentPipelineError(ValueError):
 
 
 logger = logging.getLogger(__name__)
-ANALYSIS_CACHE_VERSION = 2
-SPEAKER_TRACKING_VERSION = 3
+ANALYSIS_CACHE_VERSION = 5
+SPEAKER_TRACKING_VERSION = 5
 
 
 def store_hook_repair(
@@ -198,7 +203,8 @@ def speaker_tracking_cache_key(
 ) -> str:
     stat = source.stat()
     payload = (
-        f"{SPEAKER_TRACKING_VERSION}|{source.resolve()}|{stat.st_size}|"
+        f"{SPEAKER_TRACKING_VERSION}|{diarization.model_stamp()}|"
+        f"{source.resolve()}|{stat.st_size}|"
         f"{stat.st_mtime_ns}|{start:.3f}|{end:.3f}|{platform}"
     )
     return hashlib.sha256(payload.encode()).hexdigest()
@@ -209,6 +215,11 @@ async def cached_speaker_tracking(
 ) -> tuple[str, int] | None:
     if clip.speaker_focus != "auto":
         return None
+    if layout_report and layout_report["scenes"] and all(
+        scene["composition"] in {"pair", "group", "duo"} and scene.get("people", 0) >= 2
+        for scene in layout_report["scenes"]
+    ):
+        return "(iw-ow)/2", 0
     source = Path(project.source_path or "")
     key = speaker_tracking_cache_key(
         source, clip.start_seconds, clip.end_seconds, project.platform
@@ -223,6 +234,7 @@ async def cached_speaker_tracking(
         clip.end_seconds,
         profile.width,
         profile.height,
+        (layout_report or {}).get("turns"),
     )
     clip.tracking_cache_key = key
     clip.tracking_crop_expression = tracking[0]
@@ -347,7 +359,9 @@ async def process_score(session: AsyncSession, project_id: str) -> None:
     feedback_rows = list(
         await session.scalars(
             select(Clip)
-            .where(Clip.feedback_decision.is_not(None))
+            .join(Project, Clip.project_id == Project.id)
+            .where(Clip.feedback_decision.is_not(None), Project.deleted.is_(False),
+                   Project.brand_folder_id == project.brand_folder_id)
             .order_by(Clip.feedback_at)
         )
     )
@@ -382,8 +396,10 @@ async def process_score(session: AsyncSession, project_id: str) -> None:
         )
         for clip, project_title in memory_rows
     ]
+    feedback_signals.extend(await measured_feedback(session, project))
+    feedback_signals.extend(await social.social_feedback(session, project))
     profile = taste_context(feedback_signals)
-    taste_digest = learning_digest(profile, memories)
+    taste_digest = learning_digest(profile + repr(feedback_signals[-100:]), memories)
     await set_project_status(session, project, "scoring")
     cache_key = analysis_cache_key(
         segments,
@@ -404,6 +420,7 @@ async def process_score(session: AsyncSession, project_id: str) -> None:
             segments,
             excluded_ranges=excluded_ranges,
             taste_profile=profile,
+            feedback=feedback_signals,
             concept_memories=[
                 f"{memory.project_title} — {memory.clip_title}" for memory in memories
             ],
@@ -470,6 +487,21 @@ async def process_render(session: AsyncSession, project_id: str, clip_id: str) -
     )
     if not project or not clip:
         raise ValueError("Project or clip no longer exists")
+    owner = render_owner.get()
+    background = bool(owner and owner[2])
+    if background and (not clip.is_current or clip.status in {"approved", "rejected"}
+                       or project.archived or project.deleted):
+        return
+    if background and (
+        shutil.disk_usage(settings.storage_path).free < settings.background_min_free_gb * 1024**3
+    ):
+        raise PermanentPipelineError("Free disk space before rendering additional clips")
+    if owner:
+        from app.models import Job
+        job = await session.get(Job, owner[0])
+        expected = f"{clip.id}:v{CURRENT_RENDER_VERSION}:r{clip.edit_revision}"
+        if job and not job.idempotency_key.endswith(expected):
+            return
     if clip.status == "rejected":
         raise PermanentPipelineError("Rejected clips cannot be rendered")
     if (
@@ -479,12 +511,14 @@ async def process_render(session: AsyncSession, project_id: str, clip_id: str) -
     ):
         return
     was_approved = clip.status == "approved"
-    if project.status != "rendering":
+    if not background and project.status != "rendering":
         await set_project_status(session, project, "rendering")
     clip.status = "rendering"
     await session.commit()
 
-    output = settings.storage_path / project.id / "renders" / f"{clip.id}.mp4"
+    final_output = settings.storage_path / project.id / "renders" / f"{clip.id}.mp4"
+    output = final_output.with_name(f"{clip.id}.{owner[1]}.work.mp4") if owner else final_output
+    await report(clip.id, "layout")
     full_transcript = await stored_project_transcript(session, project.id)
     if clip.hook_repair_status == "not_checked":
         store_hook_repair(
@@ -494,7 +528,11 @@ async def process_render(session: AsyncSession, project_id: str, clip_id: str) -
     layout_report = await asyncio.to_thread(
         analyze_layout, Path(project.source_path or ""), clip.start_seconds, clip.end_seconds
     )
+    await report(clip.id, "tracking")
     speaker_tracking = await cached_speaker_tracking(session, project, clip, layout_report)
+    async def progress(stage, percent):
+        await report(clip.id, stage, percent)
+    stock_report = {"enabled": stock.enabled(project.id)}
     await render_vertical(
         Path(project.source_path or ""),
         output,
@@ -513,14 +551,19 @@ async def process_render(session: AsyncSession, project_id: str, clip_id: str) -
         clip.watermark_position or project.watermark_position,
         clip.watermark_size_percent or project.watermark_size_percent,
         clip.caption_size_percent or 100,
+        layout_report=layout_report,
+        cutaways=broll.selection(project.id),
+        stock_report=stock_report,
+        timeline=json.loads(clip.timeline or "[]"),
+        on_progress=progress,
     )
-    clip.render_path = str(output)
-    clip.render_version = CURRENT_RENDER_VERSION
-    await inspect_render_quality(session, clip, transcript, project.platform)
-    clip.status = (
-        "approved" if was_approved and clip.quality_status != "failed" else "rendered"
-    )
-    await session.commit()
+    await report(clip.id, "checking")
+    await inspect_render_quality(session, clip, transcript, project.platform, output,
+                                     stock_report)
+    await publish_render(session, clip, output, final_output, was_approved)
+    await report(clip.id, "done", 100)
+    if background:
+        return
     has_approved = await has_approved_clips(session, project.id)
     await set_project_status(session, project, "review")
     if has_approved:
@@ -558,7 +601,10 @@ async def process_render_all(session: AsyncSession, project_id: str) -> None:
         was_approved = clip.status == "approved"
         clip.status = "rendering"
         await session.commit()
-        output = settings.storage_path / project.id / "renders" / f"{clip.id}.mp4"
+        await report(clip.id, "layout")
+        final_output = settings.storage_path / project.id / "renders" / f"{clip.id}.mp4"
+        owner = render_owner.get()
+        output = final_output.with_name(f"{clip.id}.{owner[1]}.work.mp4") if owner else final_output
         if clip.hook_repair_status == "not_checked":
             store_hook_repair(
                 clip,
@@ -574,6 +620,9 @@ async def process_render_all(session: AsyncSession, project_id: str) -> None:
             analyze_layout, Path(project.source_path), clip.start_seconds, clip.end_seconds
         )
         speaker_tracking = await cached_speaker_tracking(session, project, clip, layout_report)
+        async def progress(stage, percent):
+            await report(clip.id, stage, percent)
+        stock_report = {"enabled": stock.enabled(project.id)}
         await render_vertical(
             Path(project.source_path),
             output,
@@ -592,14 +641,17 @@ async def process_render_all(session: AsyncSession, project_id: str) -> None:
             clip.watermark_position or project.watermark_position,
             clip.watermark_size_percent or project.watermark_size_percent,
             clip.caption_size_percent or 100,
+            layout_report=layout_report,
+            cutaways=broll.selection(project.id),
+            stock_report=stock_report,
+            timeline=json.loads(clip.timeline or "[]"),
+            on_progress=progress,
         )
-        clip.render_path = str(output)
-        clip.render_version = CURRENT_RENDER_VERSION
-        await inspect_render_quality(session, clip, transcript, project.platform)
-        clip.status = (
-            "approved" if was_approved and clip.quality_status != "failed" else "rendered"
-        )
-        await session.commit()
+        await report(clip.id, "checking")
+        await inspect_render_quality(session, clip, transcript, project.platform, output,
+                                     stock_report)
+        await publish_render(session, clip, output, final_output, was_approved)
+        await report(clip.id, "done", 100)
     has_approved = await has_approved_clips(session, project.id)
     await set_project_status(session, project, "review")
     if has_approved:
@@ -620,13 +672,16 @@ def _unavailable_quality_report(message: str) -> dict[str, object]:
             ("subtitle_sync", "Subtitle sync"),
             ("silence", "Audio continuity"),
             ("stable_framing", "Stable framing"),
+            ("empty_frames", "Picture continuity"),
+            ("face_edges", "Face clearance"),
+            ("speaker_match", "Visible speech"),
             ("complete_cut", "Complete cut"),
         )
     ]
     return {
         "version": QUALITY_INSPECTOR_VERSION,
         "status": "warning",
-        "score": 52,
+        "score": 100 - 8 * len(checks),
         "error": message[:500],
         "checks": checks,
     }
@@ -637,7 +692,14 @@ async def inspect_render_quality(
     clip: Clip,
     transcript: list[TimedText],
     platform: str = "tiktok",
+    path_override: Path | None = None,
+    stock_report: dict | None = None,
 ) -> None:
+    if stock_report is None:
+        try:
+            stock_report = json.loads(clip.quality_report or "{}").get("stock")
+        except (ValueError, TypeError, AttributeError):
+            stock_report = None
     clip.quality_status = "checking"
     clip.quality_score = None
     clip.quality_report = None
@@ -645,15 +707,17 @@ async def inspect_render_quality(
     await session.commit()
     try:
         report = await inspect_clip(
-            Path(clip.render_path or ""),
-            Path(clip.render_path or "").with_suffix(".captions.ass"),
+            path_override or Path(clip.render_path or ""),
+            (path_override or Path(clip.render_path or "")).with_suffix(".captions.ass"),
             transcript,
             clip.start_seconds,
             clip.end_seconds,
             platform,
+            json.loads(clip.timeline or "[]"),
         )
     except Exception as exc:
         report = _unavailable_quality_report(str(exc))
+    report["stock"] = stock_report
     clip.quality_status = str(report["status"])
     clip.quality_score = int(report["score"])
     clip.quality_report = json.dumps(report, ensure_ascii=False)
@@ -669,7 +733,7 @@ async def process_inspect(session: AsyncSession, project_id: str, clip_id: str) 
     if not project or not clip or not clip.render_path:
         raise PermanentPipelineError("Rendered clip is unavailable")
     render_path = Path(clip.render_path)
-    if not render_path.exists() or clip.render_version < CURRENT_RENDER_VERSION:
+    if not render_path.exists() or clip.render_version < MIN_PLAYABLE_RENDER_VERSION:
         raise PermanentPipelineError("Render this clip before running the inspector")
     transcript = await clip_transcript(session, clip)
     await inspect_render_quality(session, clip, transcript, project.platform)

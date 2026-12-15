@@ -2,7 +2,10 @@ import asyncio
 import json
 import logging
 import re
+import subprocess
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from math import ceil
 from pathlib import Path
 from statistics import median
@@ -10,12 +13,15 @@ from statistics import median
 import cv2
 from yt_dlp import YoutubeDL
 
+from app import broll, diarization, stock
 from app.domain import TimedText, TimedWord, clean_caption_text
-from app.layout import analyze_layout
+from app.layout import analyze_layout, read_sample
+from app.voices import audible, context_signature, preserve_order, speech_levels, synchronized_votes
 
 logger = logging.getLogger(__name__)
 
-CURRENT_RENDER_VERSION = 22
+CURRENT_RENDER_VERSION = 31
+MIN_PLAYABLE_RENDER_VERSION = 19
 
 CAPTION_FONTS = {
     "sans": ("DejaVu Sans", 72),
@@ -475,6 +481,7 @@ def _sample_motion_frames(
 def _speaker_crop_segment(
     source: Path, start: float, end: float, output_width: int = 1080,
     output_height: int = 1920, sample_interval: float | None = None,
+    turns=None, shot_offset=0.0,
 ) -> tuple[str, int]:
     capture = cv2.VideoCapture(str(source))
     width = capture.get(cv2.CAP_PROP_FRAME_WIDTH)
@@ -504,6 +511,9 @@ def _speaker_crop_segment(
     pending_center: float | None = None
     pending_count = 0
     hard_cut_indices: set[int] = set()
+    levels = None
+    checked_audio = False
+    seats = {}
 
     for index in range(sample_count):
         offset = min(duration, index * interval)
@@ -568,7 +578,20 @@ def _speaker_crop_segment(
                     )
                     for x, y, face_width, face_height in faces
                 ]
-                center = _select_active_speaker(observations, previous_center)
+                if len(observations) > 1 and not checked_audio:
+                    levels = speech_levels(source, start, end)
+                    checked_audio = True
+                if previous_center is not None and not audible(levels, offset):
+                    center = previous_center
+                else:
+                    label = next((turn["speaker"] for turn in turns or []
+                                  if turn["start"] <= shot_offset+offset < turn["end"]), None)
+                    if contains_hard_cut:
+                        seats.clear()
+                    center = _select_active_speaker(observations, previous_center)
+                    if (label and not body_fallback and len(observations) >= 2
+                            and audible(levels, offset)):
+                        center = diarization.remember_seat(seats, label, observations, center)
                 if center is not None:
                     previous_center, pending_center, pending_count = (
                         _advance_tracking_center(
@@ -637,10 +660,11 @@ def _tracking_shot_boundaries(source: Path, start: float, end: float) -> list[fl
 
 
 def _speaker_crop_expression(
-    source: Path, start: float, end: float, output_width: int = 1080, output_height: int = 1920
+    source: Path, start: float, end: float, output_width: int = 1080,
+    output_height: int = 1920, turns=None,
 ) -> tuple[str, int]:
     boundaries = _tracking_shot_boundaries(source, start, end)
-    if not boundaries:
+    if not boundaries and not turns:
         return _speaker_crop_segment(source, start, end, output_width, output_height)
     edges = [0.0, *boundaries, end - start]
     shots = []
@@ -648,7 +672,7 @@ def _speaker_crop_expression(
     interval = min(1.0, max(0.75, max(1.0, end - start) / 45))
     for left, right in zip(edges, edges[1:]):
         expression, count = _speaker_crop_segment(
-            source, start + left, start + right, output_width, output_height, interval
+            source, start + left, start + right, output_width, output_height, interval, turns, left
         )
         # Targets and motion windows stay inside their own shot, even when the
         # first usable face observation occurs after the opening frame.
@@ -663,9 +687,10 @@ async def track_speaker_crop(
     end: float,
     output_width: int = 1080,
     output_height: int = 1920,
+    turns=None,
 ) -> tuple[str, int]:
     return await asyncio.to_thread(
-        _speaker_crop_expression, source, start, end, output_width, output_height
+        _speaker_crop_expression, source, start, end, output_width, output_height, turns
     )
 
 
@@ -751,6 +776,7 @@ def _caption_phrases(words: list[TimedWord], max_words: int) -> list[list[TimedW
             phrase
             and (
                 len(phrase) >= max_words
+                or sum(len(item.text) + 1 for item in phrase) + len(word.text) > 30
                 or word.start_seconds - phrase[-1].end_seconds > 0.65
                 or phrase[-1].text.endswith((".", "?", "!"))
             )
@@ -768,14 +794,37 @@ def _keep_ranges_from_silence(
     duration: float,
     silence_intervals: list[tuple[float, float]],
     pause_padding: float = 0.12,
+    transcript: list[TimedText] | None = None,
+    clip_start: float = 0.0,
 ) -> list[tuple[float, float]]:
     """Turn detected silence into a compact timeline while retaining natural pauses."""
     cuts: list[tuple[float, float]] = []
-    for silence_start, silence_end in silence_intervals:
+    beats = sorted((unit.end_seconds - clip_start, unit.text.rstrip())
+                   for cue in transcript or [] for unit in cue.words or (cue,))
+    words = [(w.start_seconds - clip_start, w.end_seconds - clip_start)
+             for cue in transcript or [] for w in cue.words]
+    for silence_start, silence_end in sorted(silence_intervals):
         start = max(0.0, silence_start)
         end = min(duration, silence_end)
-        cut_start = 0.0 if start <= 0.05 else start + pause_padding
-        cut_end = duration if end >= duration - 0.05 else end - pause_padding
+        # Low-level speech can trigger silence detection. Preserve timed
+        # words and let punctuation determine how much space to retain.
+        for left, right in words:
+            if left < start + 0.15 < right:
+                start = max(start, right)
+            if left < end - 0.15 < right:
+                end = min(end, left)
+        if any(left < end - 0.1 and right > start + 0.1 for left, right in words):
+            continue
+        padding = pause_padding
+        if start > 0.05 and end < duration - 0.05:
+            preceding = next((text for at, text in reversed(beats)
+                              if start - 0.45 <= at <= start + 0.12), "")
+            if preceding.endswith(("?", "!", "…", "...", "—", "？", "！")):
+                padding = max(padding, 0.48)
+            elif preceding.endswith((".", "。", ":")):
+                padding = max(padding, 0.25)
+        cut_start = 0.0 if start <= 0.05 else start + padding
+        cut_end = duration if end >= duration - 0.05 else end - padding
         if cut_end - cut_start >= 0.18:
             cuts.append((cut_start, cut_end))
 
@@ -794,7 +843,7 @@ def _keep_ranges_from_silence(
 
 
 async def _speech_keep_ranges(
-    source: Path, start: float, end: float
+    source: Path, start: float, end: float, transcript: list[TimedText] | None = None
 ) -> list[tuple[float, float]]:
     duration = max(0.1, end - start)
     process = await asyncio.create_subprocess_exec(
@@ -825,7 +874,7 @@ async def _speech_keep_ranges(
         (silence_start, ends[index] if index < len(ends) else duration)
         for index, silence_start in enumerate(starts)
     ]
-    return _keep_ranges_from_silence(duration, intervals)
+    return _keep_ranges_from_silence(duration, intervals, transcript=transcript, clip_start=start)
 
 
 def _retime_caption_span(
@@ -871,6 +920,8 @@ def _animated_phrase(
                 f"{{\\c{accent}\\fscx100\\fscy{scale}\\bord7}}{text}"
                 "{\\c&H00FFFFFF&\\fscx100\\fscy100\\bord5}"
             )
+        elif any(char.isdigit() for char in text) and motion != "clean":
+            rendered.append(r"{\u1}" + text + r"{\u0}")
         else:
             rendered.append(text)
     return entrance + " ".join(rendered)
@@ -893,8 +944,11 @@ def _dynamic_caption_events(
         if words_per_phrase is not None
         else CAPTION_WORDS_PER_PHRASE[motion]
     )
-    phrases = _caption_phrases(_caption_words(transcript), phrase_length)
     timeline = keep_ranges or [(0.0, clip_end - clip_start)]
+    visible = [word for word in _caption_words(transcript)
+               if word.end_seconds > clip_start and word.start_seconds < clip_end
+               and _retime_caption_span(word.start_seconds, word.end_seconds, clip_start, timeline)]
+    phrases = _caption_phrases(visible, phrase_length)
     for phrase in phrases:
         for active_index, word in enumerate(phrase):
             if word.end_seconds <= clip_start or word.start_seconds >= clip_end:
@@ -930,16 +984,27 @@ def _write_dynamic_captions(
     platform: str = "tiktok",
     keep_ranges: list[tuple[float, float]] | None = None,
     caption_size_percent: int = 100,
+    stacks: list[tuple[float, float]] | None = None,
+    sections=None,
 ) -> int:
-    events = _dynamic_caption_events(
-        transcript,
-        clip_start,
-        clip_end,
-        motion,
-        accent_color,
-        words_per_phrase,
-        keep_ranges,
-    )
+    events = []
+    cursor = 0.0
+    # Form phrases independently so removed or hidden words cannot leak
+    # into a visible phrase on the other side of an edit.
+    for row in sections or [None]:
+        left, right = (row["start"], row["end"]) if row else (clip_start, clip_end)
+        if not row or row["captions"] != "off":
+            local = _dynamic_caption_events(
+                transcript, left, right, motion, accent_color, words_per_phrase,
+                None if row else keep_ranges,
+            )
+            shift = row.get("offset_ms", 0)/1000 if row else 0
+            for a, b, text in local:
+                lo = max(0, a + shift)
+                hi = min(right-left, b + shift)
+                if hi > lo:
+                    events.append((lo + cursor, hi + cursor, text, row))
+        cursor += right-left
     font_name, font_size = CAPTION_FONTS.get(font, CAPTION_FONTS["sans"])
     font_size = round(font_size * max(60, min(140, caption_size_percent)) / 100)
     profile = PLATFORM_PROFILES.get(platform, PLATFORM_PROFILES["tiktok"])
@@ -965,10 +1030,25 @@ def _write_dynamic_captions(
         f"{style_format}\n{dynamic_style}\n\n[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
-    lines = [
-        f"Dialogue: 0,{_ass_time(start)},{_ass_time(max(start + 0.04, end))},Dynamic,,0,0,0,,{text}"
-        for start, end, text in events
+    # Only confirmed stacks lift captions. A rejected grid or manual crop
+    # keeps the base margin, even when the initial scene plan suggested a duo.
+    timeline = keep_ranges or [(0.0, clip_end - clip_start)]
+    lifted = [
+        span for a, b in stacks or []
+        if position == "auto" and (span := _retime_caption_span(a, b, 0, timeline))
     ]
+    lines = []
+    for start, end, text, row in events:
+        upper = any(a <= (start + end) / 2 < b for a, b in lifted)
+        if row and row["frame"] != "inherit":
+            upper = False
+        margin = profile.caption_positions["upper"] if upper else 0
+        if row and row["captions"] != "inherit":
+            margin = profile.caption_positions[row["captions"]]
+        lines.append(
+            f"Dialogue: 0,{_ass_time(start)},{_ass_time(max(start + 0.04, end))},"
+            f"Dynamic,,0,0,{margin},,{text}"
+        )
     path.write_text(header + "\n".join(lines) + "\n", encoding="utf-8")
     return len(events)
 
@@ -996,7 +1076,7 @@ def _watermark_overlay(position: str, width: int, height: int) -> tuple[str, str
     return columns.get(column, columns["right"]), rows.get(row, rows["upper"])
 
 
-def _cut_timeline_filter(keep_ranges: list[tuple[float, float]]) -> str:
+def _cut_timeline_filter(keep_ranges: list[tuple[float, float]], sections=None) -> str:
     count = len(keep_ranges)
     video_labels = "".join(f"[v{index}]" for index in range(count))
     audio_labels = "".join(f"[a{index}]" for index in range(count))
@@ -1005,12 +1085,20 @@ def _cut_timeline_filter(keep_ranges: list[tuple[float, float]]) -> str:
         f"[0:a]asetpts=PTS-STARTPTS,asplit={count}{audio_labels}",
     ]
     for index, (start, end) in enumerate(keep_ranges):
+        gain = ""
+        if sections:
+            row = sections[index]
+            gain = ",volume=0" if row["mute"] else f",volume={row['gain']:.2f}dB"
         filters.extend([
             f"[v{index}]trim=start={start:.6f}:end={end:.6f},setpts=PTS-STARTPTS[vc{index}]",
-            f"[a{index}]atrim=start={start:.6f}:end={end:.6f},asetpts=PTS-STARTPTS[ac{index}]",
+            f"[a{index}]atrim=start={start:.6f}:end={end:.6f},asetpts=PTS-STARTPTS{gain}[ac{index}]",
         ])
     inputs = "".join(f"[vc{index}][ac{index}]" for index in range(count))
-    filters.append(f"{inputs}concat=n={count}:v=1:a=1[base][outa]")
+    filters.append(f"{inputs}concat=n={count}:v=1:a=1[base][speech]")
+    filters.append(
+        "[speech]highpass=f=65,afftdn=nr=6:nf=-48,"
+        "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[outa]"
+    )
     return ";".join(filters)
 
 
@@ -1018,7 +1106,11 @@ def _duo_speaker_pairs(activity: list[list[float]]) -> list[tuple[int, int]]:
     """Keep the two speaking participants visible without shuffling occupied panes."""
     if not activity or len(activity[0]) < 2:
         return []
-    pair = sorted(range(len(activity[0])), key=lambda index: -activity[0][index])[:2]
+    # Use nearby evidence to fill quiet opening slots without replacing
+    # participants who are already speaking on the first frame.
+    initial = [column[0] if column[0] >= 2.4 else min(2.3, median(column))
+               for column in zip(*activity[:3], strict=True)]
+    pair = sorted(range(len(initial)), key=lambda index: -initial[index])[:2]
     pending: dict[int, int] = {}
     selections: list[tuple[int, int]] = []
     for scores in activity:
@@ -1049,7 +1141,9 @@ def _duo_speaker_pairs(activity: list[list[float]]) -> list[tuple[int, int]]:
 
 
 def _podcast_duo_regions(
-    source: Path, start: float, end: float, tiles: list[list[int]] | None = None
+    source: Path, start: float, end: float, tiles: list[list[int]] | None = None,
+    pane_ratio: float = 1.125, continuity: list | None = None,
+    turns=None, scene_start=0.0, memory=None,
 ) -> tuple[tuple[str, str, int, int], tuple[str, str, int, int]] | None:
     """Track two people only within camera tiles verified by layout analysis."""
     if not tiles or len(tiles) < 2:
@@ -1066,23 +1160,20 @@ def _podcast_duo_regions(
     clusters: list[list[tuple[float, float, float]]] = [[] for _ in tiles]
     activity: list[dict[int, float]] = []
     sample_count = max(7, ceil((end - start) / 0.4))
+    levels = speech_levels(source, start, end) if len(tiles) > 2 else None
+    signatures = []
     for index in range(sample_count):
-        capture.set(
-            cv2.CAP_PROP_POS_MSEC,
-            (start + (end - start) * index / sample_count) * 1000,
-        )
-        ok, frame = capture.read()
+        timestamp = start + (end - start) * index / sample_count
+        ok, frame = read_sample(capture, timestamp, seek=index == 0)
         if not ok:
             activity.append({})
             continue
+        if not signatures:
+            signatures = [context_signature(frame, tile) for tile in tiles]
         scale = min(1.0, 960 / max(1, width))
         small = cv2.resize(frame, (round(width * scale), round(height * scale)))
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        capture.set(
-            cv2.CAP_PROP_POS_MSEC,
-            min(end - 0.01, start + (end - start) * index / sample_count + 0.12) * 1000,
-        )
-        after_ok, after = capture.read()
+        after_ok, after = read_sample(capture, min(end - 0.01, timestamp + 0.12))
         after_gray = gray
         if after_ok:
             after_gray = cv2.cvtColor(
@@ -1113,47 +1204,102 @@ def _podcast_duo_regions(
     centers = [(median(p[0] for p in cluster), median(p[1] for p in cluster),
                 median(p[2] for p in cluster)) for cluster in stable]
     crop_height = min(tiles[i][3] - 8 for i in stable_indices)
-    crop_width = min(min(tiles[i][2] - 8 for i in stable_indices), crop_height * 1.125)
-    crop_height = min(crop_height, crop_width / 1.125)
+    crop_width = min(min(tiles[i][2] - 8 for i in stable_indices), crop_height * pane_ratio)
+    crop_height = min(crop_height, crop_width / pane_ratio)
     if crop_width < 32 or crop_height < 32:
         return None
     regions = []
-    for tile_index, (cx, cy, _) in zip(stable_indices, centers, strict=True):
+    for tile_index, (cx, cy, face_size) in zip(stable_indices, centers, strict=True):
         tx, ty, tw, th = tiles[tile_index]
         crop_x = min(tx + tw - crop_width - 4, max(tx + 4, cx * width - crop_width / 2))
         crop_y = min(ty + th - crop_height - 4,
-                     max(ty + 4, cy * height - crop_height * 0.32))
+                     max(ty + 4, cy * height - crop_height * 0.40))
+        radius = face_size * width / 2
+        if min(cx * width - crop_x, crop_x + crop_width - cx * width,
+               cy * height - crop_y, crop_y + crop_height - cy * height) < radius:
+            return None
         regions.append(tuple(int(value) // 2 * 2 for value in
                              (crop_x, crop_y, crop_width, crop_height)))
-    selections = _duo_speaker_pairs([
+    votes = synchronized_votes([
         [sample.get(index, 0) for index in stable_indices] for sample in activity
-    ])
+    ], levels, (end - start) / sample_count)
+    if turns and memory is not None and signatures:
+        votes = diarization.guided_votes(
+            votes, turns, scene_start, (end-start)/sample_count,
+            [signatures[i] for i in stable_indices], memory,
+        )
+    selections = _duo_speaker_pairs(votes)
     verified = sum(all(stable_indices[index] in sample for index in pair)
                    for pair, sample in zip(selections, activity, strict=True))
     if verified / len(selections) < 0.8:
         return None
 
+    if continuity is not None and signatures:
+        opening = [signatures[stable_indices[i]] for i in selections[0]]
+        if preserve_order(continuity, opening):
+            selections = [(b, a) for a, b in selections]
+        continuity[:] = [signatures[stable_indices[i]] for i in selections[-1]]
+
     def pane(pane_index: int) -> tuple[str, str, int, int]:
         def coordinate(axis: int) -> str:
-            expression = str(regions[selections[-1][pane_index]][axis])
-            for index in range(len(selections) - 2, -1, -1):
-                if selections[index][pane_index] == selections[index + 1][pane_index]:
+            boundaries = []
+            positions = []
+            for index, pair in enumerate(selections):
+                value = str(regions[pair[pane_index]][axis])
+                if positions and positions[-1] == value:
                     continue
-                boundary = (end - start) * (index + 1) / sample_count
-                value = regions[selections[index][pane_index]][axis]
-                expression = f"if(lt(t\\,{boundary:.3f})\\,{value}\\,{expression})"
-            return expression
+                if positions:
+                    boundaries.append(round((end - start) * index / sample_count, 4))
+                positions.append(value)
+            return _piecewise_crop_expression(boundaries, positions)
         return coordinate(0), coordinate(1), regions[0][2], regions[0][3]
 
     return pane(0), pane(1)
 
 
+def shared_pair_regions(scene, width, height, profile):
+    """Keep the complete observed head movement plus headroom in each pane."""
+    left, right = scene["heads"]
+    divider = (left[0] + left[2] + right[0]) // 4 * 2
+    ratio = 2 * profile.width / profile.height
+    regions = []
+    for (x, y, w, h), low, high in ((left, 0, divider), (right, divider, width)):
+        pane_h = int(min(height, (high - low) / ratio, h * 3.5)) // 2 * 2
+        pane_w = int(pane_h * ratio) // 2 * 2
+        if pane_w < w * 1.35 or pane_h < h * 1.55:
+            return None
+        px = max(low, min(high - pane_w, x + w/2 - pane_w/2))
+        py = max(0, min(height - pane_h, y + h/2 - pane_h * 0.38))
+        px, py = int(px) // 2 * 2, int(py) // 2 * 2
+        if (px > x or py > y or px + pane_w < x + w or py + pane_h < y + h):
+            return None
+        regions.append((str(px), str(py), pane_w, pane_h))
+    return regions
+
+
+def _full_view(stream, label, prefix, profile):
+    return [
+        f"{stream}split=2[{prefix}backdrop][{prefix}original]",
+        f"[{prefix}backdrop]scale={profile.width // 4}:{profile.height // 4}:"
+        "force_original_aspect_ratio=increase,"
+        f"crop={profile.width // 4}:{profile.height // 4},gblur=sigma=20,"
+        f"scale={profile.width}:{profile.height},setsar=1[{prefix}background]",
+        f"[{prefix}original]scale={profile.width}:{profile.height}:"
+        f"force_original_aspect_ratio=decrease,setsar=1[{prefix}foreground]",
+        f"[{prefix}background][{prefix}foreground]overlay=(W-w)/2:(H-h)/2[{label}]",
+    ]
+
+
 async def _layout_framing(
     source: Path, start: float, end: float, profile: PlatformProfile,
     report: dict, mode: str, crop_x: str,
+    stacks: list[tuple[float, float]] | None = None,
+    sections=None,
 ) -> str:
     """Compose scenes on the original clock; overlays never stretch shot timing."""
     changes = []
+    continuity = []
+    memory = {}
     for scene in report["scenes"]:
         composition = scene["composition"]
         if mode == "source":
@@ -1161,33 +1307,39 @@ async def _layout_framing(
         elif mode in {"left", "center", "right", "single"}:
             composition = "single"
         duo = None
-        if composition == "duo":
+        if composition == "pair":
+            duo = shared_pair_regions(scene, report["width"], report["height"], profile)
+            composition = "duo" if duo else "group"
+        elif composition == "duo":
             duo = await asyncio.to_thread(
                 _podcast_duo_regions, source, start + scene["start"],
-                start + scene["end"], scene["tiles"],
+                start + scene["end"], scene["tiles"], 2 * profile.width / profile.height,
+                continuity, report.get("turns"), scene["start"], memory,
             )
             if not duo:
-                composition = "single"
+                composition = "group" if scene.get("people", 0) >= 2 else "single"
         if composition == "source" and mode != "source":
-            # Uncertainty must not turn a vertical podcast into a letterboxed shot.
-            composition = "single"
-        if composition != "source":
+            # Older reports may have only one frame of evidence for a group.
+            composition = "group" if scene.get("people", 0) >= 2 else "single"
+        # Single scenes already use the exact same filled base crop. Repeating
+        # scale/crop/overlay for each of them adds work without changing a pixel.
+        if stacks is not None and composition == "duo":
+            stacks.append((scene["start"], scene["end"]))
+        if composition in {"duo", "group"}:
             changes.append((scene, composition, duo))
+    if len(changes) == len(report["scenes"]) and changes and all(
+        composition == "group" for _, composition, _ in changes
+    ):
+        mode = "source"
+        changes = []
+    for row in sections or []:
+        if row["frame"] != "inherit":
+            span = {"start": row["start"]-start, "end": row["end"]-start}
+            changes.append((span, "group" if row["frame"] == "source" else "manual", row))
     labels = "".join(f"[layout{index}]" for index in range(len(changes) + 1))
     filters = [f"[0:v]setpts=PTS-STARTPTS,split={len(changes) + 1}{labels}"]
     if mode == "source":
-        # Explicit full-source override keeps slides/content legible, but uses
-        # the actual scene as a blurred backdrop rather than empty padding.
-        filters.extend([
-            "[layout0]split=2[backdrop][original]",
-            f"[backdrop]scale={profile.width // 4}:{profile.height // 4}:"
-            "force_original_aspect_ratio=increase,"
-            f"crop={profile.width // 4}:{profile.height // 4},gblur=sigma=20,"
-            f"scale={profile.width}:{profile.height},setsar=1[background]",
-            f"[original]scale={profile.width}:{profile.height}:"
-            "force_original_aspect_ratio=decrease,setsar=1[foreground]",
-            "[background][foreground]overlay=(W-w)/2:(H-h)/2[canvas0]",
-        ])
+        filters.extend(_full_view("[layout0]", "canvas0", "all", profile))
     else:
         # A filled base also covers fractional scene boundaries and decode gaps.
         filters.append(
@@ -1198,7 +1350,14 @@ async def _layout_framing(
         )
     for index, (scene, composition, duo) in enumerate(changes, start=1):
         trim = f"trim=start={scene['start']:.6f}:end={scene['end']:.6f}"
-        if composition == "duo":
+        if composition == "manual":
+            x = {"left": "0", "center": "(iw-ow)/2", "right": "iw-ow"}[duo["frame"]]
+            filters.append(
+                f"[layout{index}]{trim},scale={profile.width}:{profile.height}:"
+                f"force_original_aspect_ratio=increase,crop={profile.width}:{profile.height}:"
+                f"'{x}':(ih-oh)/2,setsar=1[scene{index}]"
+            )
+        elif composition == "duo":
             filters.append(f"[layout{index}]{trim},split=2[camera{index}a][camera{index}b]")
             for pane_index, (x, y, width, height) in enumerate(duo):
                 x = x.replace("t\\,", f"t-{scene['start']:.6f}\\,")
@@ -1212,18 +1371,34 @@ async def _layout_framing(
                 )
             filters.append(f"[pane{index}a][pane{index}b]vstack=inputs=2[scene{index}]")
         else:
-            filters.append(
-                f"[layout{index}]{trim},scale={profile.width}:{profile.height}:"
-                "force_original_aspect_ratio=increase,"
-                f"crop={profile.width}:{profile.height}:'{crop_x}':(ih-{profile.height})/2,"
-                f"setsar=1[scene{index}]"
-            )
+            filters.extend(_full_view(
+                f"[layout{index}]{trim},", f"scene{index}", f"group{index}", profile
+            ))
         filters.append(
             f"[canvas{index - 1}][scene{index}]overlay=0:0:eof_action=pass:repeatlast=0:"
             f"enable='gte(t,{scene['start']:.6f})*lt(t,{scene['end']:.6f})'[canvas{index}]"
         )
     filters.append(f"[canvas{len(changes)}]null[framed]")
     return ";".join(filters) + ";"
+
+
+def _nvenc_available() -> bool:
+    try:
+        return _probe_nvenc()
+    except (OSError, subprocess.SubprocessError):
+        # Docker may be busy at startup. A timeout only affects this render.
+        return False
+
+
+@lru_cache(maxsize=1)
+def _probe_nvenc() -> bool:
+    # Compiled-in encoders may lack a usable device or driver inside Docker.
+    probe = subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=1080x1920:d=0.2",
+        "-frames:v", "1", "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21",
+        "-f", "null", "-",
+    ], timeout=30, capture_output=True)
+    return probe.returncode == 0
 
 
 async def render_vertical(
@@ -1244,14 +1419,28 @@ async def render_vertical(
     watermark_position: str = "upper-right",
     watermark_size_percent: int = 18,
     caption_size_percent: int = 100,
+    layout_report: dict | None = None,
+    on_progress: Callable[[str, float | None], Awaitable[None]] | None = None,
+    cutaways: list[dict] | None = None,
+    stock_report: dict | None = None,
+    timeline: list[dict] | None = None,
 ) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     duration = max(1, end - start)
-    keep_ranges = await _speech_keep_ranges(source, start, end)
+    if on_progress:
+        await on_progress("silence", None)
+    sections = [row for row in timeline or [] if not row["skip"]]
+    # Explicit edits own the full clock, including deliberate silences.
+    if timeline and not sections:
+        raise ValueError("Timeline must keep footage")
+    keep_ranges = (
+        [(row["start"]-start, row["end"]-start) for row in sections]
+        if sections else await _speech_keep_ranges(source, start, end, transcript)
+    )
     output_duration = sum(range_end - range_start for range_start, range_end in keep_ranges)
     profile = PLATFORM_PROFILES.get(platform, PLATFORM_PROFILES["tiktok"])
     report = (
-        await asyncio.to_thread(analyze_layout, source, start, end)
+        layout_report or await asyncio.to_thread(analyze_layout, source, start, end)
         if speaker_focus in {"auto", "duo", "single"} else {
             "scenes": [{"start": 0.0, "end": end - start, "composition": "source",
                         "tiles": []}]
@@ -1267,9 +1456,15 @@ async def render_vertical(
         crop_x, detected_frames = speaker_tracking
     else:
         crop_x, detected_frames = await track_speaker_crop(
-            source, start, end, profile.width, profile.height
+            source, start, end, profile.width, profile.height, report.get("turns")
         )
+    stacks = []
+    framing = await _layout_framing(
+        source, start, end, profile, report, speaker_focus, crop_x, stacks, sections
+    )
     caption_path = output.with_suffix(".captions.ass")
+    if on_progress:
+        await on_progress("captions", None)
     caption_events = await asyncio.to_thread(
         _write_dynamic_captions,
         caption_path,
@@ -1284,6 +1479,8 @@ async def render_vertical(
         platform,
         keep_ranges,
         caption_size_percent,
+        stacks,
+        sections,
     )
     logger.info(
         "Render %s uses %d person detections, %d caption events, and removes %.2fs of silence",
@@ -1298,9 +1495,25 @@ async def render_vertical(
     command = ["ffmpeg", "-y", "-ss", str(start), "-t", str(duration), "-i", str(source)]
     # Trim both streams at the same source timestamps, then concatenate them.
     # Counting frames as 30 fps changes the speed of 24/25/60 fps sources.
-    framing = await _layout_framing(source, start, end, profile, report, speaker_focus, crop_x)
-    timeline_filter = _cut_timeline_filter(keep_ranges)
-    base_filter = framing + timeline_filter
+    timeline_filter = _cut_timeline_filter(keep_ranges, sections)
+    if stock_report is not None and stock_report.get("enabled"):
+        found = await asyncio.to_thread(stock.discover, transcript, start, keep_ranges, cutaways)
+        cutaways = [*(cutaways or []), *found]
+    shots = broll.plan(cutaways, transcript, start, keep_ranges)
+    if shots and sections:
+        cursor = 0.0
+        for row in sections:
+            until = cursor + row["end"] - row["start"]
+            if row["frame"] != "inherit":
+                shots = [s for s in shots if s[0] >= until or s[0] + s[1] <= cursor]
+            cursor = until
+    if stock_report is not None:
+        stock_report["sources"] = [
+            dict(at=round(at, 3), title=item["title"], url=item["source_url"])
+            for at, _, path in shots for item in cutaways or []
+            if item.get("source_url") and item["id"] == path.stem
+        ]
+    base_filter, base = broll.compose(command, framing + timeline_filter, shots, profile)
     has_watermark = bool(watermark_path and watermark_path.exists())
     if has_watermark:
         assert watermark_path
@@ -1313,8 +1526,8 @@ async def render_vertical(
         filter_complex = (
             base_filter
             + ";"
-            f"[1:v]scale={watermark_width}:-1[mark];"
-            f"[base][mark]overlay={overlay_x}:{overlay_y}:format=auto[{overlay_output}]"
+            f"[{len(shots)+1}:v]scale={watermark_width}:-1[mark];"
+            f"[{base}][mark]overlay={overlay_x}:{overlay_y}:format=auto[{overlay_output}]"
         )
         if caption_filter:
             filter_complex += f";[branded]{caption_filter}[outv]"
@@ -1332,35 +1545,70 @@ async def render_vertical(
         command.extend(
             [
                 "-filter_complex",
-                base_filter + f";[base]{caption_filter or 'null'}[outv]",
+                base_filter + f";[{base}]{caption_filter or 'null'}[outv]",
                 "-map",
                 "[outv]",
                 "-map",
                 "[outa]",
             ]
         )
-    command.extend(
-        [
-        "-t",
-        str(output_duration),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "21",
-        "-c:a",
-        "aac",
-        "-movflags",
-        "+faststart",
-        str(output),
-        ]
+    command.extend(["-t", str(output_duration), "-c:v"])
+    tail = ["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(output)]
+    if await asyncio.to_thread(_nvenc_available):
+        try:
+            await _encode(
+                command + ["h264_nvenc", "-preset", "p4", "-cq", "21"] + tail,
+                output_duration, on_progress,
+            )
+            return
+        except EncodingError:
+            logger.warning("Hardware encode unavailable; retrying in software")
+    await _encode(
+        command + ["libx264", "-preset", "veryfast", "-crf", "21"] + tail,
+        output_duration, on_progress,
     )
+
+
+class EncodingError(RuntimeError):
+    pass
+
+
+async def _encode(command, output_duration, on_progress):
+    command[1:1] = ["-progress", "pipe:1", "-nostats", "-loglevel", "error"]
+    if on_progress:
+        await on_progress("encoding", 0)
     process = await asyncio.create_subprocess_exec(
         *command,
-        stdout=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    _, stderr = await process.communicate()
+    async def drain_errors():
+        tail = b""
+        while chunk := await process.stderr.read(4096):
+            tail = (tail + chunk)[-4000:]
+        return tail
+    errors = asyncio.create_task(drain_errors())
+    try:
+        last_report = 0.0
+        while line := await process.stdout.readline():
+            elapsed = asyncio.get_running_loop().time()
+            if line.startswith(b"out_time_us=") and elapsed - last_report >= 1:
+                try:
+                    percent = min(100.0, max(
+                        0.0, float(line.split(b"=", 1)[1]) / (output_duration * 10000)
+                    ))
+                except ValueError:
+                    continue
+                if on_progress:
+                    await on_progress("encoding", percent)
+                last_report = elapsed
+        await process.wait()
+        stderr = await errors
+    except BaseException:
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+        await errors
+        raise
     if process.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed: {stderr.decode()[-1200:]}")
+        raise EncodingError(f"ffmpeg failed: {stderr.decode()[-1200:]}")

@@ -8,7 +8,42 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
-LAYOUT_VERSION = 5
+from app.diarization import model_stamp, speaker_turns
+
+LAYOUT_VERSION = 8
+
+
+def _grid_seam(gray):
+    """Find a sustained image discontinuity near a potential panel divider."""
+    middle = gray.shape[1] // 2
+    strip = gray[:, middle - 6:middle + 7].astype(np.int16)
+    if strip.shape[1] < 13:
+        return None
+    support = (np.abs(np.diff(strip, axis=1)) >= 12).mean(axis=0)
+    best = int(support.argmax())
+    if support[best] >= max(0.45, np.median(support) * 2.5):
+        return middle - 5 + best
+    return None
+
+
+def _edge_to_edge_tiles(gray, faces):
+    height, width = gray.shape
+    x = _grid_seam(gray)
+    if not x or len(faces) not in (2, 4):
+        return []
+    y = _grid_seam(gray.T) if len(faces) == 4 else height
+    if not y:
+        return []
+    rows = [(0, y), (y, height)] if y < height else [(0, height)]
+    tiles = []
+    for top, bottom in rows:
+        for left, right in ((0, x), (x, width)):
+            inside = [f for f in faces if left <= f[0] and top <= f[1]
+                      and f[0] + f[2] <= right and f[1] + f[3] <= bottom]
+            if len(inside) != 1:
+                return []
+            tiles.append([left, top, right - left, bottom - top])
+    return tiles
 
 
 def camera_tiles(frame, faces) -> list[list[int]]:
@@ -17,6 +52,8 @@ def camera_tiles(frame, faces) -> list[list[int]]:
     if len(faces) < 2:
         return []
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    if tiles := _edge_to_edge_tiles(gray, faces):
+        return tiles
     edges = cv2.Canny(gray, 40, 100)
     edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
@@ -124,6 +161,49 @@ def _same_tiles(first, second) -> bool:
                for a, b in zip(left, right, strict=True))
 
 
+def _podcast_faces(gray, frontal, profiles):
+    """Merge front and side views of the same head before counting guests."""
+    faces = list(frontal.detectMultiScale(gray, 1.1, 5, minSize=(22, 22)))
+    for flipped in (False, True):
+        image = cv2.flip(gray, 1) if flipped else gray
+        for x, y, w, h in profiles.detectMultiScale(image, 1.1, 5, minSize=(24, 24)):
+            if flipped:
+                x = gray.shape[1] - x - w
+            if y + h / 2 > gray.shape[0] * 0.76:
+                continue
+            if any(abs(x + w/2 - a - c/2) < max(w, c) * 0.72
+                   and abs(y + h/2 - b - d/2) < max(h, d) * 0.72
+                   for a, b, c, d in faces):
+                continue
+            faces.append((x, y, w, h))
+    return [tuple(map(int, face)) for face in faces]
+
+
+def _shared_plan(samples):
+    shared = [s["heads"] for s in samples if len(s.get("heads", [])) >= 2]
+    if len(shared) < max(2, len(samples) * 0.5):
+        return None
+    # A shared shot can be protected even when a moving guest cannot be isolated.
+    group = dict(kind="shared_camera", composition="group", tiles=[],
+                 people=max(map(len, shared)), confidence=round(len(shared) / len(samples), 2))
+    if group["people"] > 2 or len(shared) < max(3, len(samples) * 0.8):
+        return group
+    tracks = np.array([sorted(pair, key=lambda f: f[0] + f[2] / 2) for pair in shared])
+    envelopes = []
+    for track in tracks.transpose(1, 0, 2):
+        centers = track[:, :2] + track[:, 2:] / 2
+        size = np.median(track[:, 2:], axis=0)
+        if np.any(np.ptp(centers, axis=0) > size * 0.85):
+            return group
+        lo = track[:, :2].min(axis=0)
+        hi = (track[:, :2] + track[:, 2:]).max(axis=0)
+        envelopes.append([*lo.tolist(), *(hi - lo).tolist()])
+    left, right = envelopes
+    if right[0] - left[0] - left[2] < max(left[2], right[2]) * 0.65:
+        return group
+    return {**group, "composition": "pair", "heads": envelopes}
+
+
 def _summarize_scene(samples: list[dict], start: float, end: float) -> dict:
     # Never carry a face/camera position from one shot into a different shot.
     grids = [sample for sample in samples if sample["kind"] == "camera_grid"]
@@ -149,6 +229,12 @@ def _summarize_scene(samples: list[dict], start: float, end: float) -> dict:
     )
     if stable_grid:
         chosen = {**grids[0], "tiles": stable_tiles, "people": len(stable_tiles)}
+    elif shared := _shared_plan(samples):
+        chosen = shared
+        if grids:
+            chosen["composition"] = "group"
+    elif len(grids) >= max(2, len(samples) * 0.5):
+        chosen = {**grids[0], "tiles": [], "composition": "group"}
     elif all(sample["kind"] == "single_speaker" for sample in samples):
         chosen = samples[0]
     else:
@@ -157,14 +243,37 @@ def _summarize_scene(samples: list[dict], start: float, end: float) -> dict:
                   "people": max(sample["people"] for sample in samples)}
         if all(sample["kind"] == samples[0]["kind"] for sample in samples):
             chosen = {**samples[0], "composition": "source", "tiles": []}
+    # A cutaway can last only one sample. Do not require a stable pair
+    # to protect both edges when there is already evidence of a group.
+    if chosen["composition"] == "source" and chosen["people"] >= 2:
+        chosen = {**chosen, "composition": "group"}
     return {**chosen, "start": round(start, 3), "end": round(end, 3)}
+
+
+def read_sample(capture, timestamp, *, seek=False):
+    """Decode forward between nearby samples instead of replaying each GOP."""
+    target = timestamp * 1000
+    if not seek:
+        previous = capture.get(cv2.CAP_PROP_POS_MSEC)
+        while previous < target and target - previous <= 1100:
+            if not capture.grab():
+                return False, None
+            current = capture.get(cv2.CAP_PROP_POS_MSEC)
+            if current <= previous:
+                break
+            if current >= target - 0.01:
+                return capture.retrieve()
+            previous = current
+    capture.set(cv2.CAP_PROP_POS_MSEC, target)
+    return capture.read()
 
 
 def analyze_layout(source: Path, start: float, end: float) -> dict:
     """Cache a layout map before composition; timestamps are relative to this cut."""
     stat = source.stat()
     fingerprint = hashlib.sha256(
-        f"{LAYOUT_VERSION}:{stat.st_size}:{stat.st_mtime_ns}:{start:.3f}:{end:.3f}".encode()
+        f"{LAYOUT_VERSION}:{model_stamp()}:"
+        f"{stat.st_size}:{stat.st_mtime_ns}:{start:.3f}:{end:.3f}".encode()
     ).hexdigest()[:24]
     cache = source.parent / "layout-cache" / f"{fingerprint}.json"
     if cache.exists():
@@ -183,6 +292,7 @@ def analyze_layout(source: Path, start: float, end: float) -> dict:
     cascade = cv2.CascadeClassifier(
         cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
     )
+    profiles = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_profileface.xml")
     duration = end - start
     if duration <= 0 or width <= 0 or height <= 0:
         capture.release()
@@ -195,14 +305,15 @@ def analyze_layout(source: Path, start: float, end: float) -> dict:
     offset = 0.0
     try:
         while offset < duration:
-            capture.set(cv2.CAP_PROP_POS_MSEC, (start + offset) * 1000)
-            ok, frame = capture.read()
+            ok, frame = read_sample(capture, start + offset, seek=previous is None)
             if not ok:
                 break
             small = cv2.resize(frame, (round(width * scale), round(height * scale)))
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            faces = cascade.detectMultiScale(gray, 1.1, 5, minSize=(22, 22))
-            classified = classify_layout(small, list(faces))
+            faces = _podcast_faces(gray, cascade, profiles)
+            classified = classify_layout(small, faces)
+            if classified["kind"] == "shared_camera":
+                classified["heads"] = faces
             changed = previous is not None and _scene_changed(previous, small)
             if changed and samples:
                 # Refine the cut inside the sampling window instead of keeping
@@ -232,17 +343,29 @@ def analyze_layout(source: Path, start: float, end: float) -> dict:
     if not scenes:
         scenes = [{"start": 0.0, "end": duration, "kind": "unavailable",
                    "composition": "source", "confidence": 0, "tiles": [], "people": 0}]
+    for scene in scenes:
+        if width > height and scene["kind"] == "presentation":
+            scene["composition"] = "group"
     if len(scenes) >= 3 and duration / len(scenes) < 5:
         for scene in scenes:
-            if scene["composition"] != "duo":
+            if scene["composition"] in {"source", "single"}:
                 scene.update(kind="edited_sequence", composition="source", confidence=0.6)
     for scene in scenes:
+        if scene["composition"] == "pair":
+            scene["heads"] = [[round(v / scale) for v in head] for head in scene["heads"]]
+        else:
+            scene.pop("heads", None)
         scene["tiles"] = [[round(value / scale) for value in tile]
                           for tile in scene["tiles"]]
     report = {"version": LAYOUT_VERSION, "width": width, "height": height,
               "scenes": scenes, "source_start": start, "source_end": end,
-              "note": "Layout and scene detection use visual evidence. Uncertain shots preserve "
-                      "the complete source; camera grids require simultaneous visible people."}
+              "note": "Stable pairs can stack. Wider groups keep the shared view. "
+                      "Camera grids require simultaneous visible people."}
+    turns = speaker_turns(source, start, end)
+    report["turns"] = turns or []
+    report["voice_analysis"] = turns is not None
+    if turns is None and model_stamp():
+        return report
     cache.parent.mkdir(parents=True, exist_ok=True)
     temporary = cache.with_suffix(f".{uuid4().hex}.tmp")
     temporary.write_text(json.dumps(report), encoding="utf-8")

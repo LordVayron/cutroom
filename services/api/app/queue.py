@@ -42,6 +42,7 @@ async def create_job(
     project_id: str,
     clip_id: str | None = None,
     key_suffix: str | None = None,
+    priority: int = 0,
 ) -> Job:
     key = job_key(kind, project_id, clip_id, key_suffix)
     existing = await find_job(
@@ -52,6 +53,7 @@ async def create_job(
         key_suffix=key_suffix,
     )
     if existing:
+        existing.priority = max(existing.priority or 0, priority)
         return existing
     job = Job(
         kind=kind,
@@ -59,6 +61,7 @@ async def create_job(
         clip_id=clip_id,
         idempotency_key=key,
         run_after=datetime.now(UTC),
+        priority=priority,
     )
     try:
         async with session.begin_nested():

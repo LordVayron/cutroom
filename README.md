@@ -85,6 +85,8 @@ those settings, and individual clips remain editable.
 - Rare three/four-part series and longer clips, capped at 120 seconds.
 - Scene-aware framing, mouth-motion speaker tracking, verified two-person stacks,
   and filled automatic vertical crops without added letterbox bars.
+- Review local speaker turns and jump between replies with optional voice models.
+- Edit cuts, audio, camera and subtitles on the Director Mode timeline.
 - Silence tightening using one audio/video edit timeline.
 - Clean/Pulse/Kinetic captions, fonts, colors, phrase length, size, and safe zones.
 - Director Mode: trim, script correction, framing, captions, logo position/size,
@@ -93,18 +95,29 @@ those settings, and individual clips remain editable.
 - Collapsible library, three-dot actions, archive/restore, and soft removal.
 - Render all, quality inspection, human review/approval, and MP4 export.
 - Transcript, analysis, layout, and tracking caches.
-- Cut-aware speaker crops prepared per shot, with bounded FFmpeg expressions.
+- Enable optional Wikimedia Commons CC0 discovery for clips without local matches.
+- Select rights-confirmed B-roll to insert matching local footage over speech.
+- Choose automatic rendering and inspection at intake or request a shortlist.
+- Queue up to ten podcast links in one submission, one per line.
+- Review alternate openings, visual cues and possible attention drops.
+- Create platform editions and import completion counts for future rankings.
+- Renderer v31 stacks separated pairs and protects wider shared-camera groups.
+- Real render stages/encoding progress and up to two low-priority background clips.
 - Plum/ivory/sage interface and PNG wordmark.
+
+Optional daily Buffer performance sync is described in [Setup](docs/SETUP.md).
 
 ## Limits and deferred integrations
 
 The publishing calendar has been removed. Social OAuth, Composio,
-external posting, multi-account delivery, analytics ingestion, performance-based
-learning, production authentication, and billing are not implemented.
+external posting, multi-account delivery, production authentication, and billing are not implemented.
 Manual analytics and the Cover Designer UI were removed; legacy cover schema
 and routes remain. Ordinary renders no longer generate covers.
 
 Tracking, inspection, and duplicate ideas are heuristics, not guarantees.
+Background renders run one at a time when idle, yield to explicit queued work at
+processing checkpoints, and are not unlimited parallel encoding. New speculative
+queueing is disabled below 10 GB free by default. Speedup varies by source/hardware.
 Three-person stacks are not implemented. Review every clip; do not assume perfect
 speaker recognition, universal movie understanding, restored resolution, or virality.
 
